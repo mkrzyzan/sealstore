@@ -15,7 +15,7 @@ import (
 )
 
 // newTestApp opens an in-memory Badger instance so tests touch no filesystem.
-func newTestApp(t *testing.T) *MyApp {
+func newTestApp(t *testing.T) *SealStoreApp {
 	t.Helper()
 	db, err := badger.Open(badger.DefaultOptions("").WithInMemory(true))
 	if err != nil {
@@ -27,7 +27,7 @@ func newTestApp(t *testing.T) *MyApp {
 
 // apply runs a block of txs through FinalizeBlock, then Commit to flush to the
 // DB, and returns the FinalizeBlock response (mirrors the real ABCI flow).
-func apply(t *testing.T, app *MyApp, txs ...[]byte) *abcitypes.ResponseFinalizeBlock {
+func apply(t *testing.T, app *SealStoreApp, txs ...[]byte) *abcitypes.ResponseFinalizeBlock {
 	t.Helper()
 	resp, err := app.FinalizeBlock(context.Background(), &abcitypes.RequestFinalizeBlock{Txs: txs})
 	if err != nil {
@@ -40,7 +40,7 @@ func apply(t *testing.T, app *MyApp, txs ...[]byte) *abcitypes.ResponseFinalizeB
 }
 
 // query looks up a key through the app's Query handler.
-func query(t *testing.T, app *MyApp, key []byte) *abcitypes.ResponseQuery {
+func query(t *testing.T, app *SealStoreApp, key []byte) *abcitypes.ResponseQuery {
 	t.Helper()
 	resp, err := app.Query(context.Background(), &abcitypes.RequestQuery{Data: key})
 	if err != nil {
@@ -74,7 +74,7 @@ func genesisFor(pairs ...any) string {
 }
 
 // initChain runs InitChain with the given genesis app_state JSON.
-func initChain(t *testing.T, app *MyApp, appState string) {
+func initChain(t *testing.T, app *SealStoreApp, appState string) {
 	t.Helper()
 	if _, err := app.InitChain(context.Background(), &abcitypes.RequestInitChain{AppStateBytes: []byte(appState)}); err != nil {
 		t.Fatalf("InitChain: %v", err)
@@ -83,8 +83,8 @@ func initChain(t *testing.T, app *MyApp, appState string) {
 
 // payCommitTx commits a payment for the account at address `acct` with
 // commitment C.
-func payCommitTx(acct string, c [32]byte, texp, fee uint64) []byte {
-	return (&tx.PayCommitTx{Acct: []byte(acct), C: c, TExpire: texp, Fee: fee}).Marshal()
+func payCommitTx(c [32]byte, tmin uint64) []byte {
+	return (&tx.PayCommitTx{C: c, TMin: tmin}).Marshal()
 }
 
 // payRevealTx builds a PayRevealTx over the given body/hashes.
@@ -97,7 +97,7 @@ func payRevealTx(body tx.Payment, pnext, n, rcurrent []byte, texp uint64) []byte
 }
 
 // applyCode runs one block and returns the first tx's exec code (0 = accepted).
-func applyCode(t *testing.T, app *MyApp, raw []byte) uint32 {
+func applyCode(t *testing.T, app *SealStoreApp, raw []byte) uint32 {
 	t.Helper()
 	return apply(t, app, raw).TxResults[0].Code
 }
@@ -121,7 +121,7 @@ func commitFor(acct string, body tx.Payment, pnext, nonce []byte, texp uint64) [
 func validPayTxs(addr string) [][]byte {
 	body := tx.Payment{From: []byte(addr), Seq: 1, Transfers: []tx.Transfer{{To: []byte(addr), Amount: 1}}, Fee: 0}
 	return [][]byte{
-		payCommitTx(addr, [32]byte{}, 100, 0),
+		payCommitTx([32]byte{}, 100),
 		payRevealTx(body, make([]byte, 32), make([]byte, 32), make([]byte, 32), 100),
 	}
 }
@@ -191,7 +191,7 @@ func TestCheckTxValidates(t *testing.T) {
 	}
 }
 
-func accountState(t *testing.T, app *MyApp, addr string) AccountState {
+func accountState(t *testing.T, app *SealStoreApp, addr string) AccountState {
 	t.Helper()
 	q := query(t, app, acctKey(addr))
 	if q.Log != "exists" {
@@ -223,7 +223,7 @@ func TestPayRevealOpensPayeeAccount(t *testing.T) {
 	nonce := []byte("n")
 	body := tx.Payment{From: []byte(bob), Seq: 1, Transfers: []tx.Transfer{{To: []byte(carol), Amount: 10}}, Fee: 0}
 	c := commitFor(bob, body, p1, nonce, 100)
-	applyCode(t, app, payCommitTx(bob, c, 100, 0))
+	applyCode(t, app, payCommitTx(c, 100))
 	if code := applyCode(t, app, payRevealTx(body, p1, nonce, r0, 100)); code != 0 {
 		t.Fatalf("reveal code = %d, want 0", code)
 	}
@@ -252,7 +252,7 @@ func TestRevealBadPayeeRejected(t *testing.T) {
 	nonce := []byte("n")
 	body := tx.Payment{From: []byte(bob), Seq: 1, Transfers: []tx.Transfer{{To: []byte("bob"), Amount: 1}}, Fee: 0}
 	c := commitFor(bob, body, p1, nonce, 100)
-	applyCode(t, app, payCommitTx(bob, c, 100, 0))
+	applyCode(t, app, payCommitTx(c, 100))
 	if code := applyCode(t, app, payRevealTx(body, p1, nonce, r0, 100)); code == 0 {
 		t.Fatal("reveal to bad payee accepted, want rejection")
 	}
@@ -286,7 +286,7 @@ func TestInitChainPreCredits(t *testing.T) {
 	nonce := []byte("n")
 	body := tx.Payment{From: []byte(alice), Seq: 1, Transfers: []tx.Transfer{{To: []byte(bob), Amount: 7}}, Fee: 1}
 	c := commitFor(alice, body, p1, nonce, 1000)
-	applyCode(t, app, payCommitTx(alice, c, 1000, 1))
+	applyCode(t, app, payCommitTx(c, 1000))
 	if code := applyCode(t, app, payRevealTx(body, p1, nonce, rA, 1000)); code != 0 {
 		t.Fatalf("spend from genesis account rejected: code = %d", code)
 	}
@@ -338,7 +338,7 @@ func TestRevealHappyPathRotatesAndApplies(t *testing.T) {
 	body := tx.Payment{From: []byte(bob), Seq: 1, Transfers: []tx.Transfer{{To: []byte(carol), Amount: 10}}, Fee: 5}
 	nonce := []byte("nonce-01")
 	c := commitFor(bob, body, p1, nonce, 100)
-	if code := applyCode(t, app, payCommitTx(bob, c, 100, 5)); code != 0 {
+	if code := applyCode(t, app, payCommitTx(c, 100)); code != 0 {
 		t.Fatalf("commit code = %d, want 0", code)
 	}
 
@@ -371,7 +371,7 @@ func TestRevealHappyPathRotatesAndApplies(t *testing.T) {
 	// The old R0 no longer authorises either (P rotated to p1).
 	spent := tx.Payment{From: []byte(bob), Seq: 2, Transfers: []tx.Transfer{{To: []byte(carol), Amount: 1}}, Fee: 0}
 	c2 := commitFor(bob, spent, p1, []byte("n2"), 100)
-	applyCode(t, app, payCommitTx(bob, c2, 100, 0))
+	applyCode(t, app, payCommitTx(c2, 100))
 	if code := applyCode(t, app, payRevealTx(spent, p1, []byte("n2"), r0, 100)); code == 0 {
 		t.Fatal("reveal with stale R_current accepted, want nonzero")
 	}
@@ -392,7 +392,7 @@ func TestReplacementTheftRejected(t *testing.T) {
 	p1 := hash([]byte("bob-next"))
 	body := tx.Payment{From: []byte(bob), Seq: 1, Transfers: []tx.Transfer{{To: []byte(carol), Amount: 10}}, Fee: 5}
 	c := commitFor(bob, body, p1, nonce, 100)
-	if code := applyCode(t, app, payCommitTx(bob, c, 100, 5)); code != 0 {
+	if code := applyCode(t, app, payCommitTx(c, 100)); code != 0 {
 		t.Fatalf("commit code = %d, want 0", code)
 	}
 
@@ -423,7 +423,7 @@ func TestWrongSpendSecretRejected(t *testing.T) {
 	p1 := hash([]byte("bob-next"))
 	body := tx.Payment{From: []byte(bob), Seq: 1, Transfers: []tx.Transfer{{To: []byte(carol), Amount: 1}}, Fee: 0}
 	c := commitFor(bob, body, p1, nonce, 100)
-	applyCode(t, app, payCommitTx(bob, c, 100, 0))
+	applyCode(t, app, payCommitTx(c, 100))
 
 	// Correct nonce and rotation, but the wrong spend secret: hash(R_wrong) != P.
 	if code := applyCode(t, app, payRevealTx(body, p1, nonce, []byte("wrong-secret"), 100)); code == 0 {
@@ -445,12 +445,12 @@ func TestCommitExclusivity(t *testing.T) {
 	c := commitFor(bob, body, p1, nonce, 1000)
 
 	// First commit is active (far enough that it has not expired).
-	if code := applyCode(t, app, payCommitTx(bob, c, 1000, 0)); code != 0 {
+	if code := applyCode(t, app, payCommitTx(c, 1000)); code != 0 {
 		t.Fatalf("commit code = %d, want 0", code)
 	}
 	// A second commit on the same account is blocked while the first is active.
 	c2 := commitFor(bob, body, p1, []byte("n2"), 1000)
-	if code := applyCode(t, app, payCommitTx(bob, c2, 1000, 0)); code == 0 {
+	if code := applyCode(t, app, payCommitTx(c2, 1000)); code == 0 {
 		t.Fatal("second commit while one is pending accepted, want rejection")
 	}
 }
@@ -470,10 +470,10 @@ func TestCommitLazyExpiryOverwrite(t *testing.T) {
 
 	// First commit expires immediately (texp=0). By the time a second commit
 	// arrives the clock is past 0, so it is allowed to overwrite lazily.
-	if code := applyCode(t, app, payCommitTx(bob, c0, 0, 0)); code != 0 {
+	if code := applyCode(t, app, payCommitTx(c0, 0)); code != 0 {
 		t.Fatalf("commit code = %d, want 0", code)
 	}
-	if code := applyCode(t, app, payCommitTx(bob, c1, 1, 0)); code != 0 {
+	if code := applyCode(t, app, payCommitTx(c1, 1)); code != 0 {
 		t.Fatalf("secondary commit (lazy overwrite) code = %d, want 0", code)
 	}
 }
@@ -492,7 +492,7 @@ func TestRevealExpiredRejected(t *testing.T) {
 	// texp=0: the commit block leaves the clock at 1, so by reveal time the
 	// commitment is already past its expiry.
 	c := commitFor(bob, body, p1, nonce, 0)
-	if code := applyCode(t, app, payCommitTx(bob, c, 0, 0)); code != 0 {
+	if code := applyCode(t, app, payCommitTx(c, 0)); code != 0 {
 		t.Fatalf("commit code = %d, want 0", code)
 	}
 	if code := applyCode(t, app, payRevealTx(body, p1, nonce, r0, 0)); code == 0 {

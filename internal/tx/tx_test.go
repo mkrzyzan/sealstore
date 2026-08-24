@@ -100,7 +100,7 @@ func TestParseAddress(t *testing.T) {
 }
 
 func TestRoundTripPayCommit(t *testing.T) {
-	in := &PayCommitTx{Acct: []byte(hexAddr(0xab)), C: [32]byte{9}, TExpire: 100, Fee: 5}
+	in := &PayCommitTx{C: [32]byte{9}, TMin: 100}
 	out, err := Parse(in.Marshal())
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
@@ -109,11 +109,11 @@ func TestRoundTripPayCommit(t *testing.T) {
 	if !ok {
 		t.Fatalf("Parse returned %T, want *PayCommitTx", out)
 	}
-	if !bytes.Equal(got.Acct, in.Acct) || !bytes.Equal(got.C[:], in.C[:]) {
-		t.Errorf("Acct/C = %q/%x, want %q/%x", got.Acct, got.C, in.Acct, in.C)
+	if !bytes.Equal(got.C[:], in.C[:]) {
+		t.Errorf("C = %x, want %x", got.C, in.C)
 	}
-	if got.TExpire != in.TExpire || got.Fee != in.Fee {
-		t.Errorf("TExpire/Fee = %d/%d, want %d/%d", got.TExpire, got.Fee, in.TExpire, in.Fee)
+	if got.TMin != in.TMin {
+		t.Errorf("TMin = %d, want %d", got.TMin, in.TMin)
 	}
 }
 

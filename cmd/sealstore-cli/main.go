@@ -488,7 +488,7 @@ func (c *Cli) PayCommit(fromAddr, toAddr, amountStr, feeStr, texpStr string) err
 		return fmt.Errorf("generating nonce: %w", err)
 	}
 	cv := tx.CommitHash([]byte(tx.DefaultChainID), []byte(w.address()), body, pnext, nonce, texp)
-	msg := &tx.PayCommitTx{Acct: []byte(w.address()), C: cv, TExpire: texp, Fee: fee}
+	msg := &tx.PayCommitTx{C: cv, TMin: texp}
 	if err := c.broadcast(types.Tx(msg.Marshal())); err != nil {
 		return fmt.Errorf("pay_commit: %w", err)
 	}

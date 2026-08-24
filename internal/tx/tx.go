@@ -66,23 +66,18 @@ type Payment struct {
 // spend secret. `C` binds the payment body + rotation target to this account,
 // identified by its address (64 lowercase hex chars).
 type PayCommitTx struct {
-	Acct    []byte
-	C       [32]byte
-	TExpire uint64
-	Fee     uint64
+	C    [32]byte
+	TMin uint64
 }
 
 func (m *PayCommitTx) Type() TxType { return TxPayCommit }
 
 func (m *PayCommitTx) Marshal() []byte {
-	buf := make([]byte, 1+binary.MaxVarintLen64+len(m.Acct)+hashLen+2*binary.MaxVarintLen64)
+	buf := make([]byte, 1+binary.MaxVarintLen64+hashLen+2*binary.MaxVarintLen64)
 	n := 1
 	buf[0] = byte(TxPayCommit)
-	n += binary.PutUvarint(buf[n:], uint64(len(m.Acct)))
-	n += copy(buf[n:], m.Acct)
 	n += copy(buf[n:], m.C[:])
-	n += binary.PutUvarint(buf[n:], m.TExpire)
-	n += binary.PutUvarint(buf[n:], m.Fee)
+	n += binary.PutUvarint(buf[n:], m.TMin)
 	return buf[:n]
 }
 
@@ -127,7 +122,7 @@ func Parse(raw []byte) (Message, error) {
 }
 
 func parsePayCommit(b []byte) (*PayCommitTx, error) {
-	acct, rest, err := readBytes(b)
+	_, rest, err := readBytes(b)
 	if err != nil {
 		return nil, err
 	}
@@ -141,11 +136,7 @@ func parsePayCommit(b []byte) (*PayCommitTx, error) {
 	if err != nil {
 		return nil, err
 	}
-	fee, _, err := readUvar(rest)
-	if err != nil {
-		return nil, err
-	}
-	return &PayCommitTx{Acct: acct, C: c, TExpire: texp, Fee: fee}, nil
+	return &PayCommitTx{C: c, TMin: texp}, nil
 }
 
 func parsePayReveal(b []byte) (*PayRevealTx, error) {

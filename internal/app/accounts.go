@@ -68,9 +68,8 @@ func (a *AccountState) toString() string {
 
 // ActiveCommit is the recorded, spend-bound commitment for one account.
 type ActiveCommit struct {
-	C       [32]byte
-	Fee     uint64
-	TExpire uint64
+	C    [32]byte
+	TMin uint64
 }
 
 func (c *ActiveCommit) fromString(s string) error {
@@ -86,19 +85,15 @@ func (c *ActiveCommit) fromString(s string) error {
 		return fmt.Errorf("active: bad C %q", parts[0])
 	}
 	copy(c.C[:], cv)
-	c.Fee, err = strconv.ParseUint(parts[1], 10, 64)
+	c.TMin, err = strconv.ParseUint(parts[2], 10, 64)
 	if err != nil {
-		return fmt.Errorf("active: bad fee %q", parts[1])
-	}
-	c.TExpire, err = strconv.ParseUint(parts[2], 10, 64)
-	if err != nil {
-		return fmt.Errorf("active: bad t_expire %q", parts[2])
+		return fmt.Errorf("active: bad t_min %q", parts[2])
 	}
 	return nil
 }
 
 func (c *ActiveCommit) toString() string {
-	return fmt.Sprintf("%s|%d|%d", hex.EncodeToString(c.C[:]), c.Fee, c.TExpire)
+	return fmt.Sprintf("%s|%d|%d", hex.EncodeToString(c.C[:]), c.TMin)
 }
 
 // ---- key namespaces ----
@@ -111,7 +106,7 @@ const (
 
 func accountKey(acct []byte) []byte { return append([]byte(accountPrefix), acct...) }
 
-func activeKey(acct []byte) []byte { return append([]byte(activeCommitPrefix), acct...) }
+func activeKey(acct [32]byte) []byte { return append([]byte(activeCommitPrefix), acct[:]...) }
 
 // ChainID returns the chain identifier folded into every commitment.
 func ChainID() []byte { return []byte(tx.DefaultChainID) }
@@ -152,7 +147,7 @@ func loadAccount(txn *badger.Txn, acct []byte) (*AccountState, error) {
 	return &a, nil
 }
 
-func loadActive(txn *badger.Txn, acct []byte) (*ActiveCommit, error) {
+func loadActive(txn *badger.Txn, acct [32]byte) (*ActiveCommit, error) {
 	raw, ok, err := getStr(txn, activeKey(acct))
 	if err != nil {
 		return nil, err
@@ -223,7 +218,7 @@ type genesisAccounts struct {
 // on a fresh chain; each account is keyed by its address with P seeded from
 // the address itself, so whoever's wallet derives the address can spend the
 // balance. An empty or absent app_state is a no-op.
-func (m *MyApp) applyGenesis(appState []byte) error {
+func (m *SealStoreApp) applyGenesis(appState []byte) error {
 	if len(appState) == 0 {
 		return nil
 	}
@@ -249,47 +244,16 @@ func (m *MyApp) applyGenesis(appState []byte) error {
 
 // processPayCommit reserves a spend: deducts the fee and records the active
 // commitment. At most one active (non-expired) commit may exist per account.
-func (m *MyApp) processPayCommit(txn *badger.Txn, c *tx.PayCommitTx) error {
-	if _, err := tx.ParseAddress(c.Acct); err != nil {
-		return err
-	}
-	acct, err := loadAccount(txn, c.Acct)
-	if err != nil {
-		return err
-	}
-	if acct == nil {
-		return errors.New("commit: account does not exist")
-	}
-	if acct.Balance < c.Fee {
-		return errors.New("commit: insufficient balance for fee")
-	}
+func (m *SealStoreApp) processPayCommit(c *tx.PayCommitTx) error {
 
-	existing, err := loadActive(txn, c.Acct)
-	if err != nil {
-		return err
-	}
-	h, err := height(txn)
-	if err != nil {
-		return err
-	}
-	// A commit overwrites only an expired one (lazy expiry); an active one
-	// blocks until it is revealed or expires.
-	if existing != nil && h <= existing.TExpire {
-		return errors.New("commit: active commit pending")
-	}
-
-	acct.Balance -= c.Fee
-	if err := txn.Set(accountKey(c.Acct), []byte(acct.toString())); err != nil {
-		return err
-	}
-	ac := &ActiveCommit{C: c.C, Fee: c.Fee, TExpire: c.TExpire}
-	return txn.Set(activeKey(c.Acct), []byte(ac.toString()))
+	ac := &ActiveCommit{C: c.C, TMin: c.TMin}
+	return m.onGoingBlock.Set(activeKey(c.C), []byte(ac.toString()))
 }
 
 // processPayReveal authorises the payment. It recomputes the commitment from the
 // revealed body and requires an exact match, verifies the spend secret, then
 // applies the transfers and consumes the commitment.
-func (m *MyApp) processPayReveal(txn *badger.Txn, r *tx.PayRevealTx) error {
+func (m *SealStoreApp) processPayReveal(r *tx.PayRevealTx) error {
 	acct := r.Body.From
 	if _, err := tx.ParseAddress(acct); err != nil {
 		return err
@@ -299,7 +263,7 @@ func (m *MyApp) processPayReveal(txn *badger.Txn, r *tx.PayRevealTx) error {
 			return err
 		}
 	}
-	state, err := loadAccount(txn, acct)
+	state, err := loadAccount(m.onGoingBlock, acct)
 	if err != nil {
 		return err
 	}
@@ -310,23 +274,26 @@ func (m *MyApp) processPayReveal(txn *badger.Txn, r *tx.PayRevealTx) error {
 	// Recompute the commitment and require an exact match against what was
 	// committed — a substituted body cannot satisfy the pre-recorded C.
 	cExpected := tx.CommitHash(ChainID(), acct, r.Body, r.PNext, r.N, r.TExpire)
-	stored, err := loadActive(txn, acct)
+
+	var stored *ActiveCommit
+	m.db.View(func(txn *badger.Txn) error {
+		stored, err = loadActive(txn, cExpected)
+		return nil
+	})
+
 	if err != nil {
 		return err
 	}
 	if stored == nil {
 		return errors.New("reveal: no active commit")
 	}
-	if !bytes.Equal(stored.C[:], cExpected[:]) {
-		return errors.New("reveal: commitment mismatch (replacement rejected)")
-	}
 
-	h, err := height(txn)
+	h, err := height(m.onGoingBlock)
 	if err != nil {
 		return err
 	}
-	if h > stored.TExpire {
-		return errors.New("reveal: commitment expired")
+	if h < stored.TMin {
+		return errors.New("reveal: commitment not yet valid")
 	}
 
 	// Authorisation: knowledge of the current spend secret.
@@ -337,9 +304,6 @@ func (m *MyApp) processPayReveal(txn *badger.Txn, r *tx.PayRevealTx) error {
 	// Replay / ordering.
 	if !bytes.Equal(r.Body.From, acct) || r.Body.Seq != state.Seq+1 {
 		return errors.New("reveal: sequence out of order or replay")
-	}
-	if r.Body.Fee != stored.Fee {
-		return errors.New("reveal: fee does not match the committed fee")
 	}
 
 	// Balance check (the fee was already charged at commit).
@@ -357,7 +321,7 @@ func (m *MyApp) processPayReveal(txn *badger.Txn, r *tx.PayRevealTx) error {
 	// Credit each payee; a payee receiving for the first time has its account
 	// created (keyed by address, P seeded from the address itself).
 	for _, tr := range r.Body.Transfers {
-		if err := credit(txn, tr.To, tr.Amount); err != nil {
+		if err := credit(m.onGoingBlock, tr.To, tr.Amount); err != nil {
 			return err
 		}
 	}
@@ -365,9 +329,9 @@ func (m *MyApp) processPayReveal(txn *badger.Txn, r *tx.PayRevealTx) error {
 	// Key rotation + replay protection.
 	state.P = r.PNext
 	state.Seq += 1
-	if err := txn.Set(accountKey(acct), []byte(state.toString())); err != nil {
+	if err := m.onGoingBlock.Set(accountKey(acct), []byte(state.toString())); err != nil {
 		return err
 	}
 	// Consume the commitment — it cannot be replayed.
-	return txn.Delete(activeKey(acct))
+	return m.onGoingBlock.Delete(activeKey(cExpected))
 }
