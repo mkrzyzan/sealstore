@@ -1,5 +1,5 @@
 // Command sealstore-cli is a tiny command-line client for the sealstore
-// signatureless-payments ABCI app. It talks to the running CometBFT node via
+// WOTS-signed-payments ABCI app. It talks to the running CometBFT node via
 // the official RPC client.
 //
 // Usage:
@@ -8,22 +8,19 @@
 //	cli health                # one-shot command
 //	cli history
 //
-// Signatureless payment scheme:
+// WOTS payment scheme:
 //
 //	cli wallet [seed|-]                                 # create a wallet
 //	cli wallets                                         # list wallets
-//	cli transfer <from-address> <to-address> <amount> <fee> <texp>
-//	                                                    # pay_commit + pay_reveal in one shot
+//	cli transfer <from-address> <to-address> <amount> <fee>
+//	                                                    # a single WOTS-signed payment
 //	cli account <address>                               # inspect an account
-//	cli pay_commit <from-address> <to-address> <amount> <fee> <texp>
-//	cli pay_reveal <from-address>
 package main
 
 import (
 	"bufio"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -86,7 +83,7 @@ func New(rpcAddr string) (*Cli, error) {
 }
 
 // Run is the entry point. With no arguments it starts an interactive REPL;
-// with arguments it runs those commands once (e.g. "wallet", "transfer a b 10 1 1000",
+// with arguments it runs those commands once (e.g. "wallet", "transfer a b 10 1",
 // "health", "history").
 func Run(args []string) error {
 	c, err := New("")
@@ -132,25 +129,15 @@ func (c *Cli) handle(line string) error {
 	case "wallets":
 		return c.Wallets()
 	case "transfer":
-		if len(fields) != 6 {
-			return fmt.Errorf("usage: transfer <from-address> <to-address> <amount> <fee> <texp>")
+		if len(fields) != 5 {
+			return fmt.Errorf("usage: transfer <from-address> <to-address> <amount> <fee>")
 		}
-		return c.Transfer(fields[1], fields[2], fields[3], fields[4], fields[5])
+		return c.Transfer(fields[1], fields[2], fields[3], fields[4])
 	case "account":
 		if len(fields) != 2 {
 			return fmt.Errorf("usage: account <address>")
 		}
 		return c.Account(fields[1])
-	case "pay_commit":
-		if len(fields) != 6 {
-			return fmt.Errorf("usage: pay_commit <from-address> <to-address> <amount> <fee> <texp>")
-		}
-		return c.PayCommit(fields[1], fields[2], fields[3], fields[4], fields[5])
-	case "pay_reveal":
-		if len(fields) != 2 {
-			return fmt.Errorf("usage: pay_reveal <from-address>")
-		}
-		return c.PayReveal(fields[1])
 	default:
 		return fmt.Errorf("unknown command %q (try \"help\")", fields[0])
 	}
@@ -165,7 +152,7 @@ func optArg(fields []string, i int) string {
 	return ""
 }
 
-// ---- signatureless payment scheme ----
+// ---- WOTS payment scheme ----
 
 // accountInfo is the decoded on-chain account state ("balance|seq|P-hex").
 type accountInfo struct {
@@ -222,54 +209,21 @@ func parseUint(s string) (uint64, error) {
 	return v, nil
 }
 
-// parseHex32 decodes a 64-char hex string into a 32-byte field.
-func parseHex32(s string) ([32]byte, error) {
-	var out [32]byte
-	b, err := hex.DecodeString(s)
-	if err != nil || len(b) != 32 {
-		return out, fmt.Errorf("bad 32-byte hex %q", s)
-	}
-	copy(out[:], b)
-	return out, nil
-}
-
 // ---- wallets ----
 
-// wallet is a local, client-side wallet. The seed never leaves this file;
-// spend-secret preimages are derived from it as R_k = sha256("R"+seed+itoa(k)).
-// The public address is hex(sha256(R_0)) — the first hash of the chain. It is
-// its own on-chain account key and seeds the account's auth hash P at first
-// credit; the wallet holds the preimage.
+// wallet is a local, client-side wallet. Only the seed is stored (it never
+// leaves this file); every WOTS key pair is derived deterministically from it
+// on demand, so the wallet keeps no secret material on disk beyond the seed.
 type wallet struct {
-	Seed    string         `json:"seed"`
-	Step    uint64         `json:"step"` // k: R_step is the current spend secret
-	Pending *pendingCommit `json:"pending,omitempty"`
+	Seed string `json:"seed"`
 }
 
-// pendingCommit records the material of a pay_commit awaiting its reveal, so
-// pay_reveal can rebuild the exact committed body.
-type pendingCommit struct {
-	To       string `json:"to"` // payee address as given
-	Amount   uint64 `json:"amount"`
-	Fee      uint64 `json:"fee"`
-	TExpire  uint64 `json:"t_expire"`
-	Seq      uint64 `json:"seq"`
-	PNextHex string `json:"pnext_hex"`
-	NonceHex string `json:"nonce_hex"`
-}
-
-// rAt derives the k-th spend-secret preimage.
-func (w *wallet) rAt(k uint64) [32]byte {
-	b := append(append([]byte("R"), []byte(w.Seed)...), []byte(strconv.FormatUint(k, 10))...)
-	return sha256.Sum256(b)
-}
-
-// address returns the public receiving address: hex(P_0) where
-// P_0 = sha256(R_0) — the first hash of the wallet's chain.
+// address returns the public receiving address: the first WOTS root derived
+// from the seed. It is its own on-chain account key and seeds the account's
+// auth hash P at first credit; the wallet holds the seed.
 func (w *wallet) address() string {
-	r0 := w.rAt(0)
-	p0 := sha256.Sum256(r0[:])
-	return hex.EncodeToString(p0[:])
+	r := tx.DefaultParams().WOTSRoot([]byte(w.Seed), 0)
+	return hex.EncodeToString(r[:])
 }
 
 func walletDir() string {
@@ -348,11 +302,7 @@ func (c *Cli) Wallets() error {
 		if err != nil {
 			continue
 		}
-		status := ""
-		if w.Pending != nil {
-			status = " (pending commit)"
-		}
-		fmt.Printf("%s  step=%d%s\n", w.address(), w.Step, status)
+		fmt.Println(w.address())
 		any = true
 	}
 	if !any {
@@ -361,100 +311,14 @@ func (c *Cli) Wallets() error {
 	return nil
 }
 
-// Transfer moves funds the only way the chain allows: a pay_commit followed
-// immediately by its pay_reveal (they land in consecutive blocks, so the
-// commitment is already on-chain before the spend secret becomes visible).
-func (c *Cli) Transfer(fromAddr, toAddr, amountStr, feeStr, texpStr string) error {
-	if err := c.PayCommit(fromAddr, toAddr, amountStr, feeStr, texpStr); err != nil {
-		return fmt.Errorf("transfer: %w", err)
-	}
-	return c.PayReveal(fromAddr)
-}
-
-// Account prints an account's balance, seq, P and any active commit.
-func (c *Cli) Account(addr string) error {
-	a, err := c.getAccount(addr)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("account %s: balance=%d seq=%d P=%s\n", addr, a.Balance, a.Seq, a.P)
-
-	if val, ok, err := c.queryRaw("ac/" + addr); err != nil {
-		return err
-	} else if ok {
-		fmt.Printf("active commit: %s\n", string(val))
-	} else {
-		fmt.Println("active commit: none")
-	}
-	return nil
-}
-
-// getHeight returns the chain's block-height clock (0 on a fresh chain).
-func (c *Cli) getHeight() (uint64, error) {
-	val, ok, err := c.queryRaw("hgt")
-	if err != nil || !ok {
-		return 0, err
-	}
-	h, err := strconv.ParseUint(string(val), 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("bad height %q: %w", string(val), err)
-	}
-	return h, nil
-}
-
-// clearPendingCommit drops the wallet's pending commit when the chain no
-// longer honours it: either no active commit exists (already revealed, or the
-// commit never landed) or it has expired (the chain lazily overwrites expired
-// commits, and pay_reveal can no longer execute it). Returns whether the
-// pending state was dropped.
-func (c *Cli) clearPendingCommit(w *wallet) (bool, error) {
-	val, ok, err := c.queryRaw("ac/" + w.address())
-	if err != nil {
-		return false, err
-	}
-	if !ok {
-		// No active commit on-chain: the pending entry is stale.
-		w.Pending = nil
-		return true, saveWallet(w)
-	}
-	parts := strings.Split(string(val), "|")
-	if len(parts) != 3 {
-		return false, fmt.Errorf("malformed active commit %q", string(val))
-	}
-	texp, err := strconv.ParseUint(parts[2], 10, 64)
-	if err != nil {
-		return false, fmt.Errorf("bad t_expire in active commit: %w", err)
-	}
-	h, err := c.getHeight()
-	if err != nil {
-		return false, err
-	}
-	if h > texp {
-		w.Pending = nil
-		return true, saveWallet(w)
-	}
-	return false, nil
-}
-
-// PayCommit publishes the commitment for a payment from the wallet at address
-// `fromAddr`: P_next = Hash(R_{k+1}) and a fresh random nonce are derived
-// locally, and the pending commit is stored in the wallet so pay_reveal can
-// complete it.
-func (c *Cli) PayCommit(fromAddr, toAddr, amountStr, feeStr, texpStr string) error {
+// Transfer signs and submits a single WOTS-signed payment from the wallet at
+// `fromAddr`. It derives the key at the account's current sequence index (whose
+// root must be the stored P), signs the payment body, and carries the next
+// WOTS root to rotate to.
+func (c *Cli) Transfer(fromAddr, toAddr, amountStr, feeStr string) error {
 	w, err := loadWallet(fromAddr)
 	if err != nil {
 		return err
-	}
-	if w.Pending != nil {
-		// A pending commit only blocks while the chain still honours it; an
-		// expired or consumed one is overridden by this new commit.
-		dropped, err := c.clearPendingCommit(w)
-		if err != nil {
-			return err
-		}
-		if !dropped {
-			return fmt.Errorf("wallet %s already has a pending commit (run: pay_reveal %s)", fromAddr, fromAddr)
-		}
 	}
 	if _, err := tx.ParseAddress([]byte(toAddr)); err != nil {
 		return fmt.Errorf("payee must be a 64 hex char address: %w", err)
@@ -464,10 +328,6 @@ func (c *Cli) PayCommit(fromAddr, toAddr, amountStr, feeStr, texpStr string) err
 		return err
 	}
 	fee, err := parseUint(feeStr)
-	if err != nil {
-		return err
-	}
-	texp, err := parseUint(texpStr)
 	if err != nil {
 		return err
 	}
@@ -481,78 +341,27 @@ func (c *Cli) PayCommit(fromAddr, toAddr, amountStr, feeStr, texpStr string) err
 		Transfers: []tx.Transfer{{To: []byte(toAddr), Amount: amount}},
 		Fee:       fee,
 	}
-	rnext := w.rAt(w.Step + 1)
-	pnext := sha256.Sum256(rnext[:])
-	var nonce [32]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return fmt.Errorf("generating nonce: %w", err)
+	params := tx.DefaultParams()
+	index := a.Seq // the current WOTS root (index a.Seq) is what P holds
+	msg := &tx.SignPaymentTx{
+		Body:     body,
+		Sig:      params.WOTSSign([]byte(w.Seed), index, tx.PayHash(body)),
+		NextRoot: params.WOTSRoot([]byte(w.Seed), index+1),
 	}
-	cv := tx.CommitHash([]byte(tx.DefaultChainID), []byte(w.address()), body, pnext, nonce, texp)
-	msg := &tx.PayCommitTx{C: cv, TMin: texp}
 	if err := c.broadcast(types.Tx(msg.Marshal())); err != nil {
-		return fmt.Errorf("pay_commit: %w", err)
+		return fmt.Errorf("transfer: %w", err)
 	}
-	w.Pending = &pendingCommit{
-		To:       toAddr,
-		Amount:   amount,
-		Fee:      fee,
-		TExpire:  texp,
-		Seq:      body.Seq,
-		PNextHex: hex.EncodeToString(pnext[:]),
-		NonceHex: hex.EncodeToString(nonce[:]),
-	}
-	if err := saveWallet(w); err != nil {
-		return fmt.Errorf("saving pending commit: %w", err)
-	}
-	fmt.Printf("committed payment for %s: C=%s (seq=%d, fee=%d, t_expire=%d)\n",
-		w.address(), hex.EncodeToString(cv[:]), body.Seq, fee, texp)
+	fmt.Printf("payment sent: %d to %s (seq=%d, fee=%d)\n", amount, toAddr, body.Seq, fee)
 	return nil
 }
 
-// PayReveal reveals the wallet's current spend secret R_k and executes the
-// pending committed payment. On success the wallet advances to step k+1 (the
-// revealed secret is burned by the on-chain P rotation).
-func (c *Cli) PayReveal(fromAddr string) error {
-	w, err := loadWallet(fromAddr)
+// Account prints an account's balance, seq and current WOTS root P.
+func (c *Cli) Account(addr string) error {
+	a, err := c.getAccount(addr)
 	if err != nil {
 		return err
 	}
-	p := w.Pending
-	if p == nil {
-		return fmt.Errorf("wallet %s has no pending commit", fromAddr)
-	}
-	if _, err := tx.ParseAddress([]byte(p.To)); err != nil {
-		return fmt.Errorf("stored payee address invalid: %w", err)
-	}
-	pnext, err := parseHex32(p.PNextHex)
-	if err != nil {
-		return err
-	}
-	nonce, err := parseHex32(p.NonceHex)
-	if err != nil {
-		return err
-	}
-	body := tx.Payment{
-		From:      []byte(w.address()),
-		Seq:       p.Seq,
-		Transfers: []tx.Transfer{{To: []byte(p.To), Amount: p.Amount}},
-		Fee:       p.Fee,
-	}
-	msg := &tx.PayRevealTx{Body: body, PNext: pnext, N: nonce, TExpire: p.TExpire, RCurrent: w.rAt(w.Step)}
-	if berr := c.broadcast(types.Tx(msg.Marshal())); berr != nil {
-		// The reveal may have landed before the error surfaced (e.g. a client
-		// timeout after commit): if the account's seq has advanced to the
-		// pending seq, treat it as executed.
-		if a, aerr := c.getAccount(w.address()); aerr != nil || a.Seq < p.Seq {
-			return fmt.Errorf("pay_reveal: %w", berr)
-		}
-	}
-	w.Step++
-	w.Pending = nil
-	if err := saveWallet(w); err != nil {
-		return fmt.Errorf("advancing wallet: %w", err)
-	}
-	fmt.Printf("payment executed: %d to %s; wallet %s advanced to step %d\n", p.Amount, p.To, fromAddr, w.Step)
+	fmt.Printf("account %s: balance=%d seq=%d P=%s\n", addr, a.Balance, a.Seq, a.P)
 	return nil
 }
 
@@ -609,7 +418,7 @@ func (c *Cli) readlineRepl() error {
 		rl.SaveHistory(l)
 	}
 
-	fmt.Printf("sealstore cli (rpc: %s). Commands: wallet, wallets, transfer, account, pay_commit, pay_reveal, health, history, help, exit.\n", c.rpcAddr)
+	fmt.Printf("sealstore cli (rpc: %s). Commands: wallet, wallets, transfer, account, health, history, help, exit.\n", c.rpcAddr)
 	for {
 		line, err := rl.Readline()
 		if err == io.EOF {
@@ -636,7 +445,7 @@ func (c *Cli) readlineRepl() error {
 // plainRepl reads commands line-by-line without editing (used when input is
 // piped, e.g. in tests or scripts).
 func (c *Cli) plainRepl() error {
-	fmt.Printf("sealstore cli (rpc: %s). Commands: wallet, wallets, transfer, account, pay_commit, pay_reveal, health, history, help, exit.\n", c.rpcAddr)
+	fmt.Printf("sealstore cli (rpc: %s). Commands: wallet, wallets, transfer, account, health, history, help, exit.\n", c.rpcAddr)
 	reader := bufio.NewReader(os.Stdin)
 	for {
 		fmt.Print("> ")
@@ -725,15 +534,9 @@ func printHelp() {
 	fmt.Println("  wallet [seed|-]        create a wallet (random seed when omitted),")
 	fmt.Println("                        print its address (64 hex chars)")
 	fmt.Println("  wallets               list local wallets")
-	fmt.Println("  transfer <from-address> <to-address> <amount> <fee> <texp>")
-	fmt.Println("                        commit + reveal in one shot — the only")
-	fmt.Println("                        way funds move")
-	fmt.Println("  account <address>     show balance, seq, P and any active commit")
-	fmt.Println("  pay_commit <from-address> <to-address> <amount> <fee> <texp>")
-	fmt.Println("                        phase 1: commit the payment (secrets derived")
-	fmt.Println("                        from the wallet, pending state saved locally)")
-	fmt.Println("  pay_reveal <from-address>")
-	fmt.Println("                        phase 2: reveal the spend secret and execute")
+	fmt.Println("  transfer <from-address> <to-address> <amount> <fee>")
+	fmt.Println("                        send a single WOTS-signed payment")
+	fmt.Println("  account <address>     show balance, seq and the current WOTS root P")
 	fmt.Println("  health                check the node RPC is responsive")
 	fmt.Println("  history               show previous commands")
 	fmt.Println("  help                  this help")

@@ -1,41 +1,51 @@
 # Security
 
-Known properties, limitations, and open issues in the signatureless commit–reveal payment scheme.
+Known properties, limitations, and open issues in the WOTS-signed payment
+scheme. This supersedes the previous commit–reveal scheme, which was removed.
 
 ## Why the substitution attack does not land
 
-A malicious miner who sees `R_current` at reveal time cannot substitute their own `RevealTx`:
+A malicious miner who sees a broadcast `SignPaymentTx` cannot substitute their
+own transaction:
 
-1. **Exact match against the pre-recorded commit.** On reveal, `C` is recomputed from the reveal's fields and must match the commitment stored on-chain at commit time, byte-for-byte. Since `pay_hash = Hash(PaymentBody)` is inside `C`, the body, `P_next`, `N`, and `t_expire` are frozen when the commit lands; SHA-256 preimage resistance binds them.
-2. **One active commit per account.** A new commit is rejected while a non-expired one exists, so a replacement cannot be written in the only window that matters — while the original is pending and `R_current` is still valid.
+1. **The signature binds the exact body.** The WOTS signature is computed over
+   `Hash(Encode(payment_body))`. Any change to `from`, `seq`, `transfers`, or
+   `fee` changes the signed digest, and SHA-256 preimage resistance means the
+   attacker cannot produce a valid signature for a different body (they would
+   need the account's WOTS secret for this key index).
+2. **Verification needs no separate public key.** The chain reconstructs the
+   per-chain public values from the signature and requires them to hash to the
+   stored root `P`; a substituted body fails this check.
 
-Substitution would need *both* a free slot and a leaked secret, which cannot co-occur in the honest flow: `R_current` is only revealed inside a `RevealTx`, which requires a stored commit and immediately rotates `P`.
+## Why a spent key cannot be reused
 
-## Open issue 1 — Commitment does not bind the account's current secret state
+Each key index signs exactly one transaction:
 
-`C` binds the static address `A` but not the account's current `P` (nor `seq`). Theft-prevention rests on operational rules (single slot, commit-before-reveal); if those change, the same `C` could be replayed against a different state.
+- The signature reveals only partial chain values (`Hash^(ChainLen-v)(sk)`).
+- On success the account rotates `P := next_root` (the key at `seq+1`) and
+  increments `seq`; the spent key index can never authorise again because the
+  stored root has moved on.
 
-**Fix:** fold `P_cur` (the account's `P` at commit) into the commitment:
+## Forging by raising chunk values is blocked
 
-```
-C = Hash("SIGLESS_COMMIT_V1" || chain_id || A || P_cur || pay_hash || P_next || N || t_expire)
-```
+Classic WOTS forgery raises message chunk values so fewer hashes are needed to
+reach the public value. The base-16 **checksum** over the message chunks makes
+this impossible: raising message values lowers the checksum, so at least one
+chain would have to be advanced — which an attacker cannot do without the
+secret. The checksum is included in `DefaultParams`.
 
-This makes the binding provably state-specific.
+## Open issue 1 — Root does not pin the account's current state
 
-## Issue 2 — CommitTx is unauthenticated (slot-hostage DoS)
-
-Commit validation covers only address validity, balance ≥ fee, and slot availability — nothing ties the committer to the account. Anyone can file a garbage commit (far-future `t_expire`) against a victim account, rejecting legitimate commits until expiry and burning any fee already paid.
-
-Fee-priced by design; documented, not fixed. Hardening candidates: refund the fee on expiry and bound `t_expire`; or require a zero-knowledge proof of the preimage of `P_cur`.
-
-## Issue 3 — past `t_expire` accepted at commit
-
-Commit processing stores a commit whose `t_expire ≤ current height`: fee burned, slot occupied, reveal impossible. A backdated commit holds a hostage slot.
-
-**Fix:** reject `t_expire <= current height` at commit.
+`P` is a commitment to the current key's per-chain public values but does not
+itself encode `seq` or `balance`. Replay is prevented by the `seq` check and
+rotation; this is the same trust model as before and is considered acceptable.
 
 ## Accepted limitations
 
-- **Master-seed compromise is out of scope** — `S` must be protected off-chain.
-- **Commit fee is non-refundable** on forfeit (by design; doubles as the DoS gate).
+- **Master-seed compromise is out of scope** — `S` must be protected
+  off-chain; anyone with the seed can derive every WOTS key and spend the
+  account.
+- **One-time signature; no re-keying within a seq.** A wallet that signs two
+  different bodies with the same key index (e.g. a client bug) leaks enough
+  partial chains that the key should be treated as compromised; the chain
+  rejects the second `seq` anyway.

@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"fmt"
@@ -49,14 +48,21 @@ func query(t *testing.T, app *SealStoreApp, key []byte) *abcitypes.ResponseQuery
 	return resp
 }
 
-// ---- signatureless payment scheme helpers ----
+// ---- WOTS payment scheme helpers ----
 
 // acctKey builds the on-chain key of the account at address addr.
 func acctKey(addr string) []byte { return []byte("a/" + addr) }
 
-// addrOf returns the public address of a spend secret r: hex(Hash(r)). The
-// account at that address is seeded with P = Hash(r) at first credit.
-func addrOf(r []byte) string { return hex.EncodeToString(hash(r)) }
+// wotsRoot returns the WOTS root for the wallet seed at key index k.
+func wotsRoot(seed string, k uint64) [32]byte {
+	return tx.DefaultParams().WOTSRoot([]byte(seed), k)
+}
+
+// addrFor returns the address (account id) of a wallet seed: its first WOTS root.
+func addrFor(seed string) string {
+	r := wotsRoot(seed, 0)
+	return hex.EncodeToString(r[:])
+}
 
 // genesisFor builds a genesis app_state crediting the given accounts, given
 // as address/balance pairs: genesisFor(bob, 100, eve, 0).
@@ -81,19 +87,29 @@ func initChain(t *testing.T, app *SealStoreApp, appState string) {
 	}
 }
 
-// payCommitTx commits a payment for the account at address `acct` with
-// commitment C.
-func payCommitTx(c [32]byte, tmin uint64) []byte {
-	return (&tx.PayCommitTx{C: c, TMin: tmin}).Marshal()
+// signedTx builds a WOTS-signed SignPaymentTx from the wallet `seed`: the body
+// sequence is `seq` and the signing key index is seq-1 (the account's current
+// WOTS root at index seq-1 must equal the stored P).
+func signedTx(seed string, seq uint64, transfers []tx.Transfer, fee uint64) []byte {
+	from := addrFor(seed)
+	body := tx.Payment{From: []byte(from), Seq: seq, Transfers: transfers, Fee: fee}
+	params := tx.DefaultParams()
+	index := seq - 1
+	msg := &tx.SignPaymentTx{
+		Body:     body,
+		Sig:      params.WOTSSign([]byte(seed), index, tx.PayHash(body)),
+		NextRoot: params.WOTSRoot([]byte(seed), index+1),
+	}
+	return msg.Marshal()
 }
 
-// payRevealTx builds a PayRevealTx over the given body/hashes.
-func payRevealTx(body tx.Payment, pnext, n, rcurrent []byte, texp uint64) []byte {
-	var pn, nn, rc [32]byte
-	copy(pn[:], pnext)
-	copy(nn[:], n)
-	copy(rc[:], rcurrent)
-	return (&tx.PayRevealTx{Body: body, PNext: pn, N: nn, TExpire: texp, RCurrent: rc}).Marshal()
+// validSignTxs returns a single well-formed signed payment tx from the wallet at
+// `seed` — enough for mempool-style validity checks, which only require a
+// successful Parse.
+func validSignTxs(seed string) [][]byte {
+	to := addrFor("payee-seed")
+	transfers := []tx.Transfer{{To: []byte(to), Amount: 1}}
+	return [][]byte{signedTx(seed, 1, transfers, 0)}
 }
 
 // applyCode runs one block and returns the first tx's exec code (0 = accepted).
@@ -102,34 +118,10 @@ func applyCode(t *testing.T, app *SealStoreApp, raw []byte) uint32 {
 	return apply(t, app, raw).TxResults[0].Code
 }
 
-// b32 pads/copies b into a fixed 32-byte field.
-func b32(b []byte) [32]byte {
-	var out [32]byte
-	copy(out[:], b)
-	return out
-}
-
-// commitFor builds the commitment C for a payment from the account at address
-// `acct` with the given rotation target, nonce and expiry.
-func commitFor(acct string, body tx.Payment, pnext, nonce []byte, texp uint64) [32]byte {
-	return tx.CommitHash([]byte(tx.DefaultChainID), []byte(acct), body, b32(pnext), b32(nonce), texp)
-}
-
-// validPayTxs returns well-formed marshaled payment txs from the account at
-// address `addr` — enough for mempool-style validity checks, which only require
-// a successful Parse.
-func validPayTxs(addr string) [][]byte {
-	body := tx.Payment{From: []byte(addr), Seq: 1, Transfers: []tx.Transfer{{To: []byte(addr), Amount: 1}}, Fee: 0}
-	return [][]byte{
-		payCommitTx([32]byte{}, 100),
-		payRevealTx(body, make([]byte, 32), make([]byte, 32), make([]byte, 32), 100),
-	}
-}
-
 func TestIsValid(t *testing.T) {
 	app := newTestApp(t)
 
-	for _, raw := range validPayTxs(addrOf(hash([]byte("mempool-seed")))) {
+	for _, raw := range validSignTxs("mempool-seed") {
 		if code := app.isValid(raw); code != 0 {
 			t.Errorf("isValid(%x) = %d, want 0", raw, code)
 		}
@@ -137,12 +129,12 @@ func TestIsValid(t *testing.T) {
 
 	invalid := [][]byte{
 		nil,
-		[]byte("nonsense"),                      // invalid type tag
-		[]byte{byte(tx.TxPayCommit)},            // tag only, no payload
-		[]byte{byte(tx.TxPayCommit), 0x01, 'k'}, // acct but truncated commitment
-		[]byte{byte(tx.TxCommit), 0x01, 'k'},    // removed seal tag must stay unknown
-		[]byte{byte(tx.TxReveal), 0x01, 'k'},    // removed seal tag must stay unknown
-		[]byte{byte(tx.TxTransfer), 0x01, 'k'},  // removed transfer tag must stay unknown
+		[]byte("nonsense"),                       // invalid type tag
+		[]byte{byte(tx.TxSignPayment)},           // tag only, no payload
+		[]byte{byte(tx.TxSignPayment), 0x01, 'k'}, // body but truncated signature
+		[]byte{byte(tx.TxCommit), 0x01, 'k'},     // removed seal tag must stay unknown
+		[]byte{byte(tx.TxReveal), 0x01, 'k'},     // removed seal tag must stay unknown
+		[]byte{byte(tx.TxTransfer), 0x01, 'k'},   // removed transfer tag must stay unknown
 	}
 	for _, raw := range invalid {
 		if code := app.isValid(raw); code == 0 {
@@ -156,8 +148,8 @@ func TestMalformedRejected(t *testing.T) {
 
 	for _, raw := range [][]byte{
 		[]byte("nonsense"),                      // invalid type tag
-		[]byte{byte(tx.TxPayCommit)},            // tag only, no payload
-		[]byte{byte(tx.TxPayCommit), 0x05, 'k'}, // acct length prefix exceeds remaining
+		[]byte{byte(tx.TxSignPayment)},          // tag only, no payload
+		[]byte{byte(tx.TxSignPayment), 0x05, 'k'}, // acct length prefix exceeds remaining
 	} {
 		if resp := apply(t, app, raw); resp.TxResults[0].Code == 0 {
 			t.Errorf("malformed tx %x: code = 0, want nonzero", raw)
@@ -169,7 +161,7 @@ func TestCheckTxValidates(t *testing.T) {
 	app := newTestApp(t)
 	ctx := context.Background()
 
-	for _, raw := range validPayTxs(addrOf(hash([]byte("checktx-seed")))) {
+	for _, raw := range validSignTxs("checktx-seed") {
 		resp, err := app.CheckTx(ctx, &abcitypes.RequestCheckTx{Tx: raw})
 		if err != nil {
 			t.Fatalf("CheckTx(%x): %v", raw, err)
@@ -204,68 +196,9 @@ func accountState(t *testing.T, app *SealStoreApp, addr string) AccountState {
 	return a
 }
 
-func TestPayRevealOpensPayeeAccount(t *testing.T) {
-	app := newTestApp(t)
-	r0 := hash([]byte("bob-first-secret"))
-	bob := addrOf(r0)
-	initChain(t, app, genesisFor(bob, 100))
-
-	// Carol has never received funds; her account does not exist yet.
-	carolR := hash([]byte("carol-secret"))
-	carol := addrOf(carolR)
-	if q := query(t, app, acctKey(carol)); q.Log != "key does not exist" {
-		t.Fatalf("carol account pre-exists; Query log = %q", q.Log)
-	}
-
-	// Bob pays carol; the credit lazily creates her account keyed by her
-	// address, with P seeded from the address itself.
-	p1 := hash([]byte("bob-next"))
-	nonce := []byte("n")
-	body := tx.Payment{From: []byte(bob), Seq: 1, Transfers: []tx.Transfer{{To: []byte(carol), Amount: 10}}, Fee: 0}
-	c := commitFor(bob, body, p1, nonce, 100)
-	applyCode(t, app, payCommitTx(c, 100))
-	if code := applyCode(t, app, payRevealTx(body, p1, nonce, r0, 100)); code != 0 {
-		t.Fatalf("reveal code = %d, want 0", code)
-	}
-
-	ca := accountState(t, app, carol)
-	if ca.Balance != 10 {
-		t.Errorf("carol balance = %d, want 10", ca.Balance)
-	}
-	if ca.Seq != 0 {
-		t.Errorf("carol seq = %d, want 0", ca.Seq)
-	}
-	if !bytes.Equal(ca.P[:], hash(carolR)) {
-		t.Errorf("carol P = %x, want %x (seeded from her address)", ca.P, hash(carolR))
-	}
-}
-
-func TestRevealBadPayeeRejected(t *testing.T) {
-	app := newTestApp(t)
-	r0 := hash([]byte("bob-current"))
-	bob := addrOf(r0)
-	initChain(t, app, genesisFor(bob, 100))
-
-	// A payment leg to a non-address is rejected at FinalizeBlock: the chain
-	// never invents a hash (funds could lock forever).
-	p1 := hash([]byte("bob-next"))
-	nonce := []byte("n")
-	body := tx.Payment{From: []byte(bob), Seq: 1, Transfers: []tx.Transfer{{To: []byte("bob"), Amount: 1}}, Fee: 0}
-	c := commitFor(bob, body, p1, nonce, 100)
-	applyCode(t, app, payCommitTx(c, 100))
-	if code := applyCode(t, app, payRevealTx(body, p1, nonce, r0, 100)); code == 0 {
-		t.Fatal("reveal to bad payee accepted, want rejection")
-	}
-	if q := query(t, app, []byte("a/bob")); q.Log != "key does not exist" {
-		t.Fatalf("account created despite rejection; Query log = %q", q.Log)
-	}
-}
-
 func TestInitChainPreCredits(t *testing.T) {
 	app := newTestApp(t)
-	rA := hash([]byte("alice-secret"))
-	rB := hash([]byte("bobs-seed"))
-	alice, bob := addrOf(rA), addrOf(rB)
+	alice, bob := addrFor("alice-seed"), addrFor("bob-seed")
 
 	initChain(t, app, genesisFor(alice, 1000000, bob, 5))
 
@@ -273,21 +206,16 @@ func TestInitChainPreCredits(t *testing.T) {
 	if a.Balance != 1000000 || a.Seq != 0 {
 		t.Errorf("alice = %d/%d, want 1000000/0", a.Balance, a.Seq)
 	}
-	if !bytes.Equal(a.P[:], hash(rA)) {
-		t.Errorf("alice P = %x, want %x (seeded from her address)", a.P, hash(rA))
+	if a.P != wotsRoot("alice-seed", 0) {
+		t.Errorf("alice P = %x, want her first WOTS root", a.P)
 	}
 	b := accountState(t, app, bob)
 	if b.Balance != 5 {
 		t.Errorf("bob balance = %d, want 5", b.Balance)
 	}
 
-	// A pre-credited account is immediately spendable via commit+reveal.
-	p1 := hash([]byte("alice-next"))
-	nonce := []byte("n")
-	body := tx.Payment{From: []byte(alice), Seq: 1, Transfers: []tx.Transfer{{To: []byte(bob), Amount: 7}}, Fee: 1}
-	c := commitFor(alice, body, p1, nonce, 1000)
-	applyCode(t, app, payCommitTx(c, 1000))
-	if code := applyCode(t, app, payRevealTx(body, p1, nonce, rA, 1000)); code != 0 {
+	// A pre-credited account is immediately spendable via a WOTS-signed payment.
+	if code := applyCode(t, app, signedTx("alice-seed", 1, []tx.Transfer{{To: []byte(bob), Amount: 7}}, 1)); code != 0 {
 		t.Fatalf("spend from genesis account rejected: code = %d", code)
 	}
 	b2 := accountState(t, app, bob)
@@ -304,7 +232,7 @@ func TestInitChainValidates(t *testing.T) {
 		appState string
 	}{
 		{"bad address", `{"accounts":[{"address":"bob","balance":1}]}`},
-		{"uppercase address", fmt.Sprintf(`{"accounts":[{"address":%q,"balance":1}]}`, strings.ToUpper(addrOf(hash([]byte("x")))))},
+		{"uppercase address", fmt.Sprintf(`{"accounts":[{"address":%q,"balance":1}]}`, strings.ToUpper(addrFor("x")))},
 		{"malformed json", `{"accounts":`},
 	} {
 		app := newTestApp(t)
@@ -324,27 +252,58 @@ func TestInitChainValidates(t *testing.T) {
 	}
 }
 
-func TestRevealHappyPathRotatesAndApplies(t *testing.T) {
+func TestSignPaymentOpensPayeeAccount(t *testing.T) {
 	app := newTestApp(t)
-	r0 := hash([]byte("bob-current"))
-	r1 := hash([]byte("bob-next"))
-	p1 := hash(r1)
-	bob := addrOf(r0)
-	carol := addrOf(hash([]byte("carol-seed")))
-
+	bob := addrFor("bob-seed")
 	initChain(t, app, genesisFor(bob, 100))
 
-	// Bob commits a payment of 10 to carol with a fee.
-	body := tx.Payment{From: []byte(bob), Seq: 1, Transfers: []tx.Transfer{{To: []byte(carol), Amount: 10}}, Fee: 5}
-	nonce := []byte("nonce-01")
-	c := commitFor(bob, body, p1, nonce, 100)
-	if code := applyCode(t, app, payCommitTx(c, 100)); code != 0 {
-		t.Fatalf("commit code = %d, want 0", code)
+	// Carol has never received funds; her account does not exist yet.
+	carol := addrFor("carol-seed")
+	if q := query(t, app, acctKey(carol)); q.Log != "key does not exist" {
+		t.Fatalf("carol account pre-exists; Query log = %q", q.Log)
 	}
 
-	body.Fee = 5
-	if code := applyCode(t, app, payRevealTx(body, p1, nonce, r0, 100)); code != 0 {
-		t.Fatalf("reveal code = %d, want 0", code)
+	// Bob pays carol; the credit lazily creates her account keyed by her
+	// address, with P seeded from the address itself.
+	if code := applyCode(t, app, signedTx("bob-seed", 1, []tx.Transfer{{To: []byte(carol), Amount: 10}}, 0)); code != 0 {
+		t.Fatalf("sign code = %d, want 0", code)
+	}
+
+	ca := accountState(t, app, carol)
+	if ca.Balance != 10 {
+		t.Errorf("carol balance = %d, want 10", ca.Balance)
+	}
+	if ca.Seq != 0 {
+		t.Errorf("carol seq = %d, want 0", ca.Seq)
+	}
+	if ca.P != wotsRoot("carol-seed", 0) {
+		t.Errorf("carol P = %x, want %x (seeded from her address)", ca.P, wotsRoot("carol-seed", 0))
+	}
+}
+
+func TestSignPaymentBadPayeeRejected(t *testing.T) {
+	app := newTestApp(t)
+	bob := addrFor("bob-seed")
+	initChain(t, app, genesisFor(bob, 100))
+
+	// A payment leg to a non-address is rejected at FinalizeBlock: the chain
+	// never invents a hash (funds could lock forever).
+	if code := applyCode(t, app, signedTx("bob-seed", 1, []tx.Transfer{{To: []byte("bob"), Amount: 1}}, 0)); code == 0 {
+		t.Fatal("payment to bad payee accepted, want rejection")
+	}
+	if q := query(t, app, []byte("a/bob")); q.Log != "key does not exist" {
+		t.Fatalf("account created despite rejection; Query log = %q", q.Log)
+	}
+}
+
+func TestSignPaymentHappyPathRotatesAndApplies(t *testing.T) {
+	app := newTestApp(t)
+	bob := addrFor("bob-seed")
+	carol := addrFor("carol-seed")
+	initChain(t, app, genesisFor(bob, 100))
+
+	if code := applyCode(t, app, signedTx("bob-seed", 1, []tx.Transfer{{To: []byte(carol), Amount: 10}}, 5)); code != 0 {
+		t.Fatalf("sign code = %d, want 0", code)
 	}
 
 	b := accountState(t, app, bob)
@@ -354,148 +313,94 @@ func TestRevealHappyPathRotatesAndApplies(t *testing.T) {
 	if b.Seq != 1 {
 		t.Errorf("bob seq = %d, want 1", b.Seq)
 	}
-	if !bytes.Equal(b.P[:], p1) {
-		t.Errorf("bob P = %x, want %x (rotated)", b.P, p1)
+	if b.P != wotsRoot("bob-seed", 1) {
+		t.Errorf("bob P = %x, want %x (rotated to next WOTS root)", b.P, wotsRoot("bob-seed", 1))
 	}
 	ca := accountState(t, app, carol)
 	if ca.Balance != 10 {
 		t.Errorf("carol balance = %d, want 10", ca.Balance)
 	}
-
-	// Active commit is consumed: a second reveal of the same body is a replay
-	// and must be rejected (no active commit remains).
-	if code := applyCode(t, app, payRevealTx(body, p1, nonce, r0, 100)); code == 0 {
-		t.Fatal("replayed reveal accepted, want rejection")
-	}
-
-	// The old R0 no longer authorises either (P rotated to p1).
-	spent := tx.Payment{From: []byte(bob), Seq: 2, Transfers: []tx.Transfer{{To: []byte(carol), Amount: 1}}, Fee: 0}
-	c2 := commitFor(bob, spent, p1, []byte("n2"), 100)
-	applyCode(t, app, payCommitTx(c2, 100))
-	if code := applyCode(t, app, payRevealTx(spent, p1, []byte("n2"), r0, 100)); code == 0 {
-		t.Fatal("reveal with stale R_current accepted, want nonzero")
-	}
 }
 
-func TestReplacementTheftRejected(t *testing.T) {
+func TestSignPaymentReplayRejected(t *testing.T) {
 	app := newTestApp(t)
-	r0 := hash([]byte("bob-current"))
-	mine := hash([]byte("attacker-secret"))
-	bob := addrOf(r0)
-	eve := addrOf(mine)
-
-	initChain(t, app, genesisFor(bob, 100, eve, 0))
-
-	// Bob commits his legitimate payment (to carol) first.
-	carol := addrOf(hash([]byte("c-seed")))
-	nonce := []byte("committed-n")
-	p1 := hash([]byte("bob-next"))
-	body := tx.Payment{From: []byte(bob), Seq: 1, Transfers: []tx.Transfer{{To: []byte(carol), Amount: 10}}, Fee: 5}
-	c := commitFor(bob, body, p1, nonce, 100)
-	if code := applyCode(t, app, payCommitTx(c, 100)); code != 0 {
-		t.Fatalf("commit code = %d, want 0", code)
-	}
-
-	// A miner substitutes a different payee (eve) in the revealed body. Its
-	// recomputed commitment cannot match the stored C, so it is rejected even
-	// though the authorising secret r0 (hash == bob.P) is correct.
-	evil := tx.Payment{From: []byte(bob), Seq: 1, Transfers: []tx.Transfer{{To: []byte(eve), Amount: 10}}, Fee: 5}
-	if code := applyCode(t, app, payRevealTx(evil, hash([]byte("evil-next")), []byte("evil-n"), r0, 100)); code == 0 {
-		t.Fatal("replacement attack accepted, want rejection")
-	}
-
-	// The attacker's account must not get credited.
-	m := accountState(t, app, eve)
-	if m.Balance != 0 {
-		t.Errorf("eve balance = %d, want 0", m.Balance)
-	}
-}
-
-func TestWrongSpendSecretRejected(t *testing.T) {
-	app := newTestApp(t)
-	r0 := hash([]byte("bob-current"))
-	bob := addrOf(r0)
-	carol := addrOf(hash([]byte("c-seed")))
-
+	bob := addrFor("bob-seed")
+	carol := addrFor("carol-seed")
 	initChain(t, app, genesisFor(bob, 100))
 
-	nonce := []byte("n")
-	p1 := hash([]byte("bob-next"))
-	body := tx.Payment{From: []byte(bob), Seq: 1, Transfers: []tx.Transfer{{To: []byte(carol), Amount: 1}}, Fee: 0}
-	c := commitFor(bob, body, p1, nonce, 100)
-	applyCode(t, app, payCommitTx(c, 100))
-
-	// Correct nonce and rotation, but the wrong spend secret: hash(R_wrong) != P.
-	if code := applyCode(t, app, payRevealTx(body, p1, nonce, []byte("wrong-secret"), 100)); code == 0 {
-		t.Fatal("reveal with wrong R_current accepted, want nonzero")
+	txBytes := signedTx("bob-seed", 1, []tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	if code := applyCode(t, app, txBytes); code != 0 {
+		t.Fatalf("first spend code = %d, want 0", code)
+	}
+	// Replaying the same tx (stale seq) must be rejected.
+	if code := applyCode(t, app, txBytes); code == 0 {
+		t.Fatal("replayed signed tx accepted, want rejection")
 	}
 }
 
-func TestCommitExclusivity(t *testing.T) {
+func TestSignPaymentWrongSignatureRejected(t *testing.T) {
 	app := newTestApp(t)
-	r0 := hash([]byte("bob-current"))
-	bob := addrOf(r0)
-	carol := addrOf(hash([]byte("c-seed")))
-
+	bob := addrFor("bob-seed")
+	carol := addrFor("carol-seed")
 	initChain(t, app, genesisFor(bob, 100))
 
-	p1 := hash([]byte("bob-next"))
-	nonce := []byte("n")
-	body := tx.Payment{From: []byte(bob), Seq: 1, Transfers: []tx.Transfer{{To: []byte(carol), Amount: 1}}, Fee: 0}
-	c := commitFor(bob, body, p1, nonce, 1000)
-
-	// First commit is active (far enough that it has not expired).
-	if code := applyCode(t, app, payCommitTx(c, 1000)); code != 0 {
-		t.Fatalf("commit code = %d, want 0", code)
+	raw := signedTx("bob-seed", 1, []tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	// Corrupt the signature bytes in the marshaled form: find the sig length
+	// prefix and flip a byte inside the sig.
+	msg, err := tx.Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
 	}
-	// A second commit on the same account is blocked while the first is active.
-	c2 := commitFor(bob, body, p1, []byte("n2"), 1000)
-	if code := applyCode(t, app, payCommitTx(c2, 1000)); code == 0 {
-		t.Fatal("second commit while one is pending accepted, want rejection")
+	st := msg.(*tx.SignPaymentTx)
+	bad := *st
+	bad.Sig = append([]byte(nil), st.Sig...)
+	bad.Sig[0] ^= 0xff
+	if code := applyCode(t, app, bad.Marshal()); code == 0 {
+		t.Fatal("signed tx with corrupted signature accepted, want rejection")
 	}
 }
 
-func TestCommitLazyExpiryOverwrite(t *testing.T) {
+func TestSignPaymentTamperedBodyRejected(t *testing.T) {
 	app := newTestApp(t)
-	r0 := hash([]byte("bob-current"))
-	bob := addrOf(r0)
-	carol := addrOf(hash([]byte("c-seed")))
-
+	bob := addrFor("bob-seed")
+	carol := addrFor("carol-seed")
 	initChain(t, app, genesisFor(bob, 100))
 
-	p1 := hash([]byte("bob-next"))
-	body := tx.Payment{From: []byte(bob), Seq: 1, Transfers: []tx.Transfer{{To: []byte(carol), Amount: 1}}, Fee: 0}
-	c0 := commitFor(bob, body, p1, []byte("n0"), 0)
-	c1 := commitFor(bob, body, p1, []byte("n1"), 100)
-
-	// First commit expires immediately (texp=0). By the time a second commit
-	// arrives the clock is past 0, so it is allowed to overwrite lazily.
-	if code := applyCode(t, app, payCommitTx(c0, 0)); code != 0 {
-		t.Fatalf("commit code = %d, want 0", code)
+	// Sign a payment of 1, then substitute the payee amount in the body without
+	// re-signing: the signature no longer verifies against the stored root.
+	raw := signedTx("bob-seed", 1, []tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	msg, err := tx.Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
 	}
-	if code := applyCode(t, app, payCommitTx(c1, 1)); code != 0 {
-		t.Fatalf("secondary commit (lazy overwrite) code = %d, want 0", code)
+	st := msg.(*tx.SignPaymentTx)
+	evil := *st
+	evil.Body = st.Body
+	evil.Body.Transfers = []tx.Transfer{{To: []byte(carol), Amount: 999}}
+	if code := applyCode(t, app, evil.Marshal()); code == 0 {
+		t.Fatal("signed tx with tampered body accepted, want rejection")
 	}
 }
 
-func TestRevealExpiredRejected(t *testing.T) {
+func TestSignPaymentInsufficientBalance(t *testing.T) {
 	app := newTestApp(t)
-	r0 := hash([]byte("bob-current"))
-	bob := addrOf(r0)
-	carol := addrOf(hash([]byte("c-seed")))
+	bob := addrFor("bob-seed")
+	carol := addrFor("carol-seed")
+	initChain(t, app, genesisFor(bob, 10))
 
+	if code := applyCode(t, app, signedTx("bob-seed", 1, []tx.Transfer{{To: []byte(carol), Amount: 11}}, 0)); code == 0 {
+		t.Fatal("payment exceeding balance accepted, want rejection")
+	}
+}
+
+func TestSignPaymentOutOfOrderSeq(t *testing.T) {
+	app := newTestApp(t)
+	bob := addrFor("bob-seed")
+	carol := addrFor("carol-seed")
 	initChain(t, app, genesisFor(bob, 100))
 
-	p1 := hash([]byte("bob-next"))
-	nonce := []byte("n")
-	body := tx.Payment{From: []byte(bob), Seq: 1, Transfers: []tx.Transfer{{To: []byte(carol), Amount: 1}}, Fee: 0}
-	// texp=0: the commit block leaves the clock at 1, so by reveal time the
-	// commitment is already past its expiry.
-	c := commitFor(bob, body, p1, nonce, 0)
-	if code := applyCode(t, app, payCommitTx(c, 0)); code != 0 {
-		t.Fatalf("commit code = %d, want 0", code)
-	}
-	if code := applyCode(t, app, payRevealTx(body, p1, nonce, r0, 0)); code == 0 {
-		t.Fatal("reveal after t_expire accepted, want rejection")
+	// Seq 2 when the account is still at 0 is out of order.
+	if code := applyCode(t, app, signedTx("bob-seed", 2, []tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)); code == 0 {
+		t.Fatal("out-of-order signed tx accepted, want rejection")
 	}
 }

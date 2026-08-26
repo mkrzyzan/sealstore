@@ -1,16 +1,19 @@
 // Package tx defines the binary wire format for SealStore transactions.
 //
-// SealStore's signatureless-payment transactions are transmitted as typed
-// structs marshaled to a pure binary form with the standard library's
-// encoding/binary package. This package is the single source of truth for that
-// format, shared by the ABCI app (state.go/accounts.go) and the CLI
-// (cmd/sealstore-cli/main.go).
+// SealStore's WOTS-signed payments are transmitted as typed structs marshaled
+// to a pure binary form with the standard library's encoding/binary package.
+// This package is the single source of truth for that format, shared by the
+// ABCI app (state.go/accounts.go) and the CLI (cmd/sealstore-cli/main.go).
 //
-// Layout (all multi-byte lengths are uvarints; the hashes are raw byte arrays,
-// so there is no endianness in play):
+// A payment is a single signed transaction: the wallet signs the canonical
+// payment body with a Winternitz one-time signature (see wots.go) derived from
+// its seed, and carries the WOTS root to rotate the account to for the next
+// transaction.
 //
-//	PayCommitTx: Tag(1) | uvarint(len(acct)) | acct | 32 raw C bytes | uvarint(t_expire) | uvarint(fee)
-//	PayRevealTx: Tag(1) | Payment body | 32 raw PNext bytes | 32 raw N bytes | uvarint(t_expire) | 32 raw RCurrent bytes
+// Layout (all multi-byte lengths are uvarints; hashes are raw byte arrays, so
+// there is no endianness in play):
+//
+//	SignPaymentTx: Tag(1) | Payment body | uvarint(len(sig)) | sig | 32 raw NextRoot bytes
 package tx
 
 import (
@@ -25,12 +28,11 @@ import (
 type TxType uint8
 
 const (
-	TxUnknown  TxType = iota
-	TxCommit          // reserved: the plain key/value seal tx was removed; the chain is payments-only
-	TxReveal          // reserved: the plain key/value seal tx was removed; the chain is payments-only
-	TxTransfer        // reserved: the standalone transfer tx was removed; funds move only via pay_commit/pay_reveal
-	TxPayCommit
-	TxPayReveal
+	TxUnknown   TxType = iota
+	TxCommit           // reserved: the plain key/value seal tx was removed; the chain is payments-only
+	TxReveal           // reserved: the plain key/value seal tx was removed; the chain is payments-only
+	TxTransfer         // reserved: the standalone transfer tx was removed; funds move only via sign_payment
+	TxSignPayment
 )
 
 // hashLen is the length of a sha256 digest, the fixed-size payload of a commit.
@@ -42,7 +44,7 @@ type Message interface {
 	Marshal() []byte
 }
 
-// ---- signatureless payment scheme (accounts) ----
+// ---- WOTS-signed payment scheme (accounts) ----
 
 // Transfer is one credit leg of a payment body: pay `Amount` to the payee
 // account at address `To` (64 lowercase hex chars).
@@ -51,10 +53,9 @@ type Transfer struct {
 	Amount uint64
 }
 
-// Payment is the revealed payment body: who paid (their address), the sequence
+// Payment is the signed payment body: who paid (their address), the sequence
 // number, the credit legs, and the fee. Its canonical encoding (see
-// EncodePayment) is what the commitment C binds, so commit and reveal must
-// agree on it.
+// EncodePayment) is what the WOTS signature binds.
 type Payment struct {
 	From      []byte
 	Seq       uint64
@@ -62,47 +63,27 @@ type Payment struct {
 	Fee       uint64
 }
 
-// PayCommitTx records a commitment to a future payment without revealing the
-// spend secret. `C` binds the payment body + rotation target to this account,
-// identified by its address (64 lowercase hex chars).
-type PayCommitTx struct {
-	C    [32]byte
-	TMin uint64
-}
-
-func (m *PayCommitTx) Type() TxType { return TxPayCommit }
-
-func (m *PayCommitTx) Marshal() []byte {
-	buf := make([]byte, 1+binary.MaxVarintLen64+hashLen+2*binary.MaxVarintLen64)
-	n := 1
-	buf[0] = byte(TxPayCommit)
-	n += copy(buf[n:], m.C[:])
-	n += binary.PutUvarint(buf[n:], m.TMin)
-	return buf[:n]
-}
-
-// PayRevealTx authorises a payment by revealing the spend secret `RCurrent`
-// (whose hash must equal the account's current P) alongside the full body.
-type PayRevealTx struct {
+// SignPaymentTx authorises a payment with a WOTS signature over the payment
+// body. The account's stored auth hash is the WOTS root whose secret the
+// signer knows; `Sig` verifies under that root, and `NextRoot` is the WOTS root
+// to rotate the account to so the spent key cannot be reused.
+type SignPaymentTx struct {
 	Body     Payment
-	PNext    [32]byte
-	N        [32]byte
-	TExpire  uint64
-	RCurrent [32]byte
+	Sig      []byte
+	NextRoot [32]byte
 }
 
-func (m *PayRevealTx) Type() TxType { return TxPayReveal }
+func (m *SignPaymentTx) Type() TxType { return TxSignPayment }
 
-func (m *PayRevealTx) Marshal() []byte {
+func (m *SignPaymentTx) Marshal() []byte {
 	body := EncodePayment(m.Body)
-	buf := make([]byte, 1+len(body)+3*hashLen+binary.MaxVarintLen64)
+	buf := make([]byte, 1+len(body)+binary.MaxVarintLen64+len(m.Sig)+hashLen)
 	n := 1
-	buf[0] = byte(TxPayReveal)
+	buf[0] = byte(TxSignPayment)
 	n += copy(buf[n:], body)
-	n += copy(buf[n:], m.PNext[:])
-	n += copy(buf[n:], m.N[:])
-	n += binary.PutUvarint(buf[n:], m.TExpire)
-	n += copy(buf[n:], m.RCurrent[:])
+	n += binary.PutUvarint(buf[n:], uint64(len(m.Sig)))
+	n += copy(buf[n:], m.Sig)
+	n += copy(buf[n:], m.NextRoot[:])
 	return buf[:n]
 }
 
@@ -112,55 +93,28 @@ func Parse(raw []byte) (Message, error) {
 		return nil, errors.New("tx: empty transaction")
 	}
 	switch TxType(raw[0]) {
-	case TxPayCommit:
-		return parsePayCommit(raw[1:])
-	case TxPayReveal:
-		return parsePayReveal(raw[1:])
+	case TxSignPayment:
+		return parseSignPayment(raw[1:])
 	default:
 		return nil, fmt.Errorf("tx: unknown type tag %d", raw[0])
 	}
 }
 
-func parsePayCommit(b []byte) (*PayCommitTx, error) {
-	_, rest, err := readBytes(b)
-	if err != nil {
-		return nil, err
-	}
-	if len(rest) < hashLen {
-		return nil, errors.New("tx: pay commit hash truncated")
-	}
-	var c [32]byte
-	copy(c[:], rest[:hashLen])
-	rest = rest[hashLen:]
-	texp, rest, err := readUvar(rest)
-	if err != nil {
-		return nil, err
-	}
-	return &PayCommitTx{C: c, TMin: texp}, nil
-}
-
-func parsePayReveal(b []byte) (*PayRevealTx, error) {
+func parseSignPayment(b []byte) (*SignPaymentTx, error) {
 	body, rest, err := readPayment(b)
 	if err != nil {
 		return nil, err
 	}
-	var pnext, n, rcurrent [32]byte
-	for _, out := range []*[32]byte{&pnext, &n} {
-		if len(rest) < hashLen {
-			return nil, errors.New("tx: pay reveal hash truncated")
-		}
-		copy(out[:], rest[:hashLen])
-		rest = rest[hashLen:]
-	}
-	texp, rest, err := readUvar(rest)
+	sig, rest, err := readBytes(rest)
 	if err != nil {
 		return nil, err
 	}
 	if len(rest) < hashLen {
-		return nil, errors.New("tx: pay reveal RCurrent truncated")
+		return nil, errors.New("tx: sign payment next root truncated")
 	}
-	copy(rcurrent[:], rest[:hashLen])
-	return &PayRevealTx{Body: body, PNext: pnext, N: n, TExpire: texp, RCurrent: rcurrent}, nil
+	var next [32]byte
+	copy(next[:], rest[:hashLen])
+	return &SignPaymentTx{Body: body, Sig: sig, NextRoot: next}, nil
 }
 
 // readPayment parses a canonical Payment and returns it plus the remaining bytes.
@@ -208,19 +162,11 @@ func readUvar(b []byte) (uint64, []byte, error) {
 	return v, b[n:], nil
 }
 
-// ---- commitment construction (single source of truth) ----
+// ---- canonical body encoding (single source of truth) ----
 
-// DefaultChainID is the chain identifier folded into every commitment. Real
-// nodes can override it; commit, reveal and the CLI must all use the same value
-// or the recomputed commitment will not match the stored one.
-const DefaultChainID = "sealstore"
-
-// DomainTag separates this scheme's commitments from any other hash usage.
-const DomainTag = "SIGLESS_COMMIT_V1"
-
-// EncodePayment is the canonical binary encoding of a Payment used both for the
-// wire form of a PayRevealTx and for the commitment hash, so commit and reveal
-// agree byte-for-byte.
+// EncodePayment is the canonical binary encoding of a Payment used for the wire
+// form of a SignPaymentTx, so the wallet signs and the chain verifies the same
+// bytes.
 func EncodePayment(p Payment) []byte {
 	s := varintSize(uint64(len(p.From))) + len(p.From)
 	s += varintSize(p.Seq)
@@ -244,43 +190,21 @@ func EncodePayment(p Payment) []byte {
 	return buf[:n]
 }
 
-// PayHash is Hash(PaymentBody) from the spec — hashing the canonical body.
+// PayHash is the hash of the canonical payment body — the message a WOTS
+// signature signs.
 func PayHash(p Payment) [32]byte {
 	return sha256.Sum256(EncodePayment(p))
-}
-
-// CommitHash computes the commitment C per the spec:
-//
-//	C = Hash("SIGLESS_COMMIT_V1" || chain_id || A || pay_hash || P_next || N || t_expire)
-//
-// Variable-length inputs (chain_id, A) are uvarint-length-prefixed so the
-// framing is unambiguous.
-func CommitHash(chainID, acct []byte, p Payment, pNext, nonce [32]byte, tExpire uint64) [32]byte {
-	pay := PayHash(p)
-	s := len(DomainTag) + varintSize(uint64(len(chainID))) + len(chainID) +
-		varintSize(uint64(len(acct))) + len(acct) + hashLen + hashLen + hashLen + varintSize(tExpire)
-	buf := make([]byte, s)
-	n := 0
-	n += copy(buf[n:], DomainTag)
-	n += binary.PutUvarint(buf[n:], uint64(len(chainID)))
-	n += copy(buf[n:], chainID)
-	n += binary.PutUvarint(buf[n:], uint64(len(acct)))
-	n += copy(buf[n:], acct)
-	n += copy(buf[n:], pay[:])
-	n += copy(buf[n:], pNext[:])
-	n += copy(buf[n:], nonce[:])
-	n += binary.PutUvarint(buf[n:], tExpire)
-	return sha256.Sum256(buf[:n])
 }
 
 // varintSize returns an upper bound for the encoded size of v.
 func varintSize(v uint64) int { return binary.MaxVarintLen64 }
 
 // ParseAddress validates a public account address: exactly 64 lowercase hex
-// chars (a sha256 digest). The address IS the on-chain account key, and its
-// bytes seed the account's auth hash P when the account is first created —
-// so the chain never invents a hash: funds credited to anything else would
-// be locked forever (no preimage) or spendable by anyone (public string).
+// chars (a sha256 digest). The address IS the on-chain account key and the
+// first WOTS root of the wallet that owns it; when the account is first created
+// its auth hash P is seeded from the address itself — so the chain never
+// invents a hash: funds credited to anything else would be locked forever (no
+// one knows its WOTS preimage) or spendable by anyone (public string).
 func ParseAddress(addr []byte) ([32]byte, error) {
 	var out [32]byte
 	if len(addr) != 2*hashLen {

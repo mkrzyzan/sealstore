@@ -23,23 +23,15 @@ func TestParseUnknownTag(t *testing.T) {
 
 func TestParseTruncatedVarint(t *testing.T) {
 	// Acct length prefix sets the continuation bit but is never completed.
-	if _, err := Parse([]byte{byte(TxPayCommit), 0x80}); err == nil {
+	if _, err := Parse([]byte{byte(TxSignPayment), 0x80}); err == nil {
 		t.Error("Parse with truncated length prefix succeeded, want error")
 	}
 }
 
 func TestParseLengthExceedsData(t *testing.T) {
 	// Declared acct length 5, but only 3 bytes follow the prefix.
-	if _, err := Parse([]byte{byte(TxPayCommit), 0x05, 'k', 'e', 'y'}); err == nil {
+	if _, err := Parse([]byte{byte(TxSignPayment), 0x05, 'k', 'e', 'y'}); err == nil {
 		t.Error("Parse with over-long length prefix succeeded, want error")
-	}
-}
-
-func TestParsePayCommitShortHash(t *testing.T) {
-	// Valid acct, but only 31 trailing bytes for the 32-byte commitment C.
-	raw := append([]byte{byte(TxPayCommit), 0x01, 'k'}, make([]byte, 31)...)
-	if _, err := Parse(raw); err == nil {
-		t.Error("Parse with truncated pay commit hash succeeded, want error")
 	}
 }
 
@@ -48,19 +40,29 @@ func TestParseOverflowVarint(t *testing.T) {
 	// reports it with a negative byte count, which readBytes must reject.
 	prefix := bytes.Repeat([]byte{0xff}, 9)
 	prefix = append(prefix, 0x02)
-	raw := append([]byte{byte(TxPayCommit)}, prefix...)
+	raw := append([]byte{byte(TxSignPayment)}, prefix...)
 	if _, err := Parse(raw); err == nil {
 		t.Error("Parse with overflowing length prefix succeeded, want error")
 	}
 }
 
 func TestParseRemovedTagsRejected(t *testing.T) {
-	// The seal (commit/reveal) and standalone-transfer tags are reserved: bytes
-	// carrying them must fail Parse as unknown tags.
+	// The seal (commit/reveal), standalone-transfer, and old pay_commit/pay_reveal
+	// tags are reserved: bytes carrying them must fail Parse as unknown tags.
 	for _, tag := range []TxType{TxCommit, TxReveal, TxTransfer} {
 		if _, err := Parse([]byte{byte(tag), 0x01, 'k'}); err == nil {
 			t.Errorf("Parse with removed tag %d succeeded, want error", tag)
 		}
+	}
+}
+
+func TestParseSignPaymentShortNextRoot(t *testing.T) {
+	// A valid body and sig length, but fewer than 32 trailing bytes for the root.
+	body := Payment{From: []byte(hexAddr(0xab)), Seq: 1}
+	raw := (&SignPaymentTx{Body: body, Sig: []byte{1, 2, 3}, NextRoot: [32]byte{}}).Marshal()
+	raw = raw[:len(raw)-1]
+	if _, err := Parse(raw); err == nil {
+		t.Error("Parse with truncated next root succeeded, want error")
 	}
 }
 
@@ -99,39 +101,23 @@ func TestParseAddress(t *testing.T) {
 	}
 }
 
-func TestRoundTripPayCommit(t *testing.T) {
-	in := &PayCommitTx{C: [32]byte{9}, TMin: 100}
-	out, err := Parse(in.Marshal())
-	if err != nil {
-		t.Fatalf("Parse: %v", err)
+func TestRoundTripSignPayment(t *testing.T) {
+	params := DefaultParams()
+	seed := []byte("some-seed")
+	body := Payment{From: []byte(hexAddr(0xaa)), Seq: 1, Transfers: []Transfer{{To: []byte(hexAddr(0xbb)), Amount: 10}}, Fee: 5}
+	in := &SignPaymentTx{
+		Body:     body,
+		Sig:      params.WOTSSign(seed, 0, PayHash(body)),
+		NextRoot: params.WOTSRoot(seed, 1),
 	}
-	got, ok := out.(*PayCommitTx)
-	if !ok {
-		t.Fatalf("Parse returned %T, want *PayCommitTx", out)
-	}
-	if !bytes.Equal(got.C[:], in.C[:]) {
-		t.Errorf("C = %x, want %x", got.C, in.C)
-	}
-	if got.TMin != in.TMin {
-		t.Errorf("TMin = %d, want %d", got.TMin, in.TMin)
-	}
-}
 
-func TestRoundTripPayReveal(t *testing.T) {
-	in := &PayRevealTx{
-		Body:     Payment{From: []byte(hexAddr(0xab)), Seq: 3, Transfers: []Transfer{{To: []byte(hexAddr(0xcd)), Amount: 10}, {To: []byte(hexAddr(0xef)), Amount: 4}}, Fee: 5},
-		PNext:    [32]byte{1},
-		N:        [32]byte{2},
-		TExpire:  99,
-		RCurrent: [32]byte{3},
-	}
 	out, err := Parse(in.Marshal())
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	got, ok := out.(*PayRevealTx)
+	got, ok := out.(*SignPaymentTx)
 	if !ok {
-		t.Fatalf("Parse returned %T, want *PayRevealTx", out)
+		t.Fatalf("Parse returned %T, want *SignPaymentTx", out)
 	}
 	if !bytes.Equal(got.Body.From, in.Body.From) || got.Body.Seq != in.Body.Seq || got.Body.Fee != in.Body.Fee {
 		t.Errorf("Body = %+v, want %+v", got.Body, in.Body)
@@ -139,35 +125,22 @@ func TestRoundTripPayReveal(t *testing.T) {
 	if len(got.Body.Transfers) != len(in.Body.Transfers) {
 		t.Fatalf("transfer count = %d, want %d", len(got.Body.Transfers), len(in.Body.Transfers))
 	}
-	for i := range in.Body.Transfers {
-		if !bytes.Equal(got.Body.Transfers[i].To, in.Body.Transfers[i].To) || got.Body.Transfers[i].Amount != in.Body.Transfers[i].Amount {
-			t.Errorf("Transfer[%d] = %+v, want %+v", i, got.Body.Transfers[i], in.Body.Transfers[i])
-		}
+	if !bytes.Equal(got.Sig, in.Sig) {
+		t.Errorf("Sig = %x, want %x", got.Sig, in.Sig)
 	}
-	if !bytes.Equal(got.PNext[:], in.PNext[:]) || !bytes.Equal(got.N[:], in.N[:]) || !bytes.Equal(got.RCurrent[:], in.RCurrent[:]) {
-		t.Errorf("hashes PNext/N/RCurrent = %x/%x/%x, want %x/%x/%x", got.PNext, got.N, got.RCurrent, in.PNext, in.N, in.RCurrent)
-	}
-	if got.TExpire != in.TExpire {
-		t.Errorf("TExpire = %d, want %d", got.TExpire, in.TExpire)
+	if !bytes.Equal(got.NextRoot[:], in.NextRoot[:]) {
+		t.Errorf("NextRoot = %x, want %x", got.NextRoot, in.NextRoot)
 	}
 }
 
-func TestCommitHashMatchesPayHash(t *testing.T) {
-	// The commitment must be deterministic and bind the body: changing any input
-	// (including the body) changes C.
+func TestPayHashDeterministic(t *testing.T) {
 	p := Payment{From: []byte(hexAddr(0xab)), Seq: 1, Transfers: []Transfer{{To: []byte(hexAddr(0xcd)), Amount: 7}}, Fee: 2}
-	pnext := [32]byte{1}
-	nonce := [32]byte{2}
-	c1 := CommitHash([]byte("sealstore"), []byte(hexAddr(0xab)), p, pnext, nonce, 100)
-	if c1 != CommitHash([]byte("sealstore"), []byte(hexAddr(0xab)), p, pnext, nonce, 100) {
-		t.Error("CommitHash not deterministic")
+	if PayHash(p) != PayHash(p) {
+		t.Error("PayHash not deterministic")
 	}
 	p2 := p
 	p2.Fee = 99
-	if c1 == CommitHash([]byte("sealstore"), []byte(hexAddr(0xab)), p2, pnext, nonce, 100) {
-		t.Error("CommitHash unchanged despite body change")
-	}
-	if c1 == CommitHash([]byte("other"), []byte(hexAddr(0xab)), p, pnext, nonce, 100) {
-		t.Error("CommitHash unchanged despite chain id change")
+	if PayHash(p) == PayHash(p2) {
+		t.Error("PayHash unchanged despite body change")
 	}
 }

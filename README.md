@@ -1,55 +1,53 @@
-# 🔐 SealStore — a signatureless payments chain (CometBFT)
+# 🔐 SealStore — a WOTS-signed payments chain (CometBFT)
 
-A sovereign CometBFT blockchain where every payment is authorised by a **hash
-preimage** instead of a signature: a spend is a commit‑reveal over the payment
-body and a rotating spend secret, so no key is ever exposed.
+A sovereign CometBFT blockchain where every payment is authorised by a
+**Winternitz one-time signature (WOTS)** instead of an ECDSA key. The wallet
+signs each payment with a hash-chain one-time key derived from its seed; only
+`sha256` stands between an attacker and the funds, and the spent key is burned
+on use.
 
 ## 🤔 What problem it solves
 
 Shor's algorithm breaks ECDSA: every signed payment exposes the public key, and
-every exposed key is a future forged spend. SealStore removes the signature
-**completely** — a spend is authorised by a hash preimage (`Hash(R_current) =
-P`), so only sha256 stands between an attacker and the funds, and quantum
-computers merely halve hash strength (Grover), they don't break it. Revealed
-secrets burn on use (`P` rotates): nothing reusable is ever exposed.
+every exposed key is a future forged spend. SealStore replaces ECDSA with WOTS —
+a hash-based signature scheme that is secure against quantum adversaries (a
+quantum computer merely halves hash strength via Grover, it doesn't break it).
+Each payment is a single transaction carrying a WOTS signature; the account
+rotates to a fresh WOTS root afterward, so nothing reusable is ever exposed.
 
 ## ⚙️ How it works
 
-Payments are **signatureless**: an account authorises a spend by revealing a
-hash preimage, not by signing. Accounts hold `{balance, seq, P}`, where `P` is
-the current auth hash (`Hash(R_current)`); each spend rotates `P`, so the
-revealed secret is burned the moment it becomes public.
+A **WOTS key** is a set of hash chains. The wallet derives the `k`-th key
+deterministically from its seed; its **root** (the hash of all the chains'
+public values) is what the chain stores as the account's auth hash `P`. To pay,
+the wallet signs the hash of the payment body with the key whose root equals the
+account's current `P`, and carries the **next** root to rotate to.
+
+- **WOTS parameters** are tunable (`HashLen`, `ChunkBits`); the defaults sign a
+  32-byte digest in 4-bit chunks: 64 message chunks + 3 checksum chunks = 67
+  chains, a ~2144-byte signature.
+- **Verification needs no public key.** The chain rebuilds each chain's public
+  value from the signature and confirms they hash to the stored root `P` — so
+  the signature both proves knowledge of the key and pins the exact payment
+  body (a miner cannot swap in a different payment).
 
 The leading byte is the type tag, byte strings are uvarint-length-prefixed, and
-hashes are raw 32-byte arrays.
-
-- **pay_commit** — reserve a spend without revealing the secret: deduct the
-  fee and record `C`; at most one active commit per account (an expired one
-  is overridden)
-- **pay_reveal** — authorise and execute: check `Hash(R_current) = P`, apply
-  the transfers, rotate `P := P_next`, consume the commitment
-
-Two phases, because once `R_current` is visible a miner could substitute a
-different payment — the commitment `C` binds the payment body and rotation
-target before the secret is out
-([full spec](docs/signatureless-commit-reveal.md)).
+hashes are raw 32-byte arrays. Full spec:
+[`docs/wots-signed-payments.md`](docs/wots-signed-payments.md).
 
 ### 🆚 vs ECDSA-signature payments
 
-| | Signatureless (this chain) | ECDSA payment (typical) |
+| | WOTS (this chain) | ECDSA payment (typical) |
 |---|---|---|
-| **Byte footprint** | ~336 B in 2 txs (102 + 234); auth is four 32-B hashes | ~110 B in 1 tx — Bitcoin P2WPKH (71 B sig + 33 B pubkey) or Ethereum (65 B r‖s‖v) |
-| **Computation** | 3 sha256 (~1 µs) — no curve math; the client only derives and hashes | 1 ECDSA verify (double scalar multiplication, ~50–100 µs); the client signs |
-| **Blockchain ops** | 2 txs; active-commit state + height clock for expiry; fee at commit; one pending spend per account; settles in ≥ 2 blocks | 1 tx; two balance writes; settles in 1 confirmation |
+| **Byte footprint** | ~2.2 KB in 1 tx (signature dominated by 67×32-B chains) | ~110 B in 1 tx — Bitcoin P2WPKH or Ethereum (65 B r‖s‖v) |
+| **Computation** | ~67 chains × 15 sha256 to verify (~µs) — no curve math | 1 ECDSA verify (double scalar multiplication, ~50–100 µs) |
+| **Post-quantum** | Resistant (hash-based); Grover halves strength only | Broken by Shor's algorithm |
+| **Blockchain ops** | 1 tx; single signed payment; `P` rotates to next WOTS root | 1 tx; two balance writes |
 
-- **You pay:** ~3× the bytes and a second block inclusion; pending spends
-  serialize per account
-- **You gain:** ~50–100× cheaper verification (every node verifies every tx —
-  hashes, not curve math), only stdlib `sha256`, and no Shor exposure
-- **Burned on use:** a revealed secret can never authorise anything again —
-  `P` has rotated and the commitment is consumed
-- ~192 of the 336 bytes are addresses stored as hex ASCII; raw 32-byte
-  addresses would bring the total to ~240 B
+- **You pay:** a much larger signature and one-time keys (each account must
+  rotate to a fresh root every spend).
+- **You gain:** quantum-resistant signatures with only stdlib `sha256`, a
+  single signed transaction (no two-phase commit–reveal), and no curve math.
 
 ## 📦 Requirements
 
@@ -90,73 +88,56 @@ The node RPC is then at `localhost:26657`.
 
 ```bash
 ./sealstore-cli health
-./sealstore-cli wallets                          # list wallets (address, step)
+./sealstore-cli wallets                          # list wallets (address)
 ./sealstore-cli wallet                           # create a wallet (random seed)
-./sealstore-cli transfer addr1 addr2 1 2 1000    # commit + reveal in one
+./sealstore-cli transfer addr1 addr2 1 2         # a single WOTS-signed payment
 ./sealstore-cli account addr1                    # → balance, seq, P
 ```
 
-## 💸 Signatureless payments (accounts)
+## 💸 WOTS payments (accounts)
 
-Payments are authorised by **hash preimage only** — no signatures (see
-[`docs/signatureless-commit-reveal.md`](docs/signatureless-commit-reveal.md)).
-Accounts hold `{balance, seq, P}`; spending rotates `P` and burns the revealed
-secret.
+Payments are authorised by a **WOTS signature** — no ECDSA keys (see
+[`docs/wots-signed-payments.md`](docs/wots-signed-payments.md)). Accounts hold
+`{balance, seq, P}`; spending signs with the current key and rotates `P` to the
+next WOTS root, burning the spent one-time key.
 
-**The address is the first hash.** A public address is exactly 64 hex chars —
-`Hash(R_0)`, the first hash of the wallet's secret chain. The address *is* the
-account id. Accounts come into existence in two ways: pre-credited in the
-genesis `app_state`, or lazily when they receive their first payment — either
-way the account is keyed by the address with auth hash `P` seeded from the
-address bytes (so `P` equals the address until the first spend rotates it).
-Anything that isn't a 64-hex address is rejected — the chain never invents a
-hash, since funds sent to a hash whose preimage nobody knows would be locked
-forever.
+**The address is the first WOTS root.** A public address is exactly 64 hex
+chars — `WOTSRoot(seed, 0)`, the first root of the wallet's key chain. The
+address *is* the account id. Accounts come into existence in two ways:
+pre-credited in the genesis `app_state`, or lazily when they receive their first
+payment — either way the account is keyed by the address with auth hash `P`
+seeded from the address bytes (so `P` equals the address until the first spend
+rotates it). Anything that isn't a 64-hex address is rejected — the chain never
+invents a hash, since funds sent to a hash whose seed nobody knows would be
+locked forever.
 
-**Funds move one way only:** `pay_commit` + `pay_reveal`. The commitment `C`
-binds the payment body, the next auth hash `P_next`, a nonce and the expiry
-*before* the secret is revealed, so a miner cannot substitute a different
-payment. The wallet derives `P_next = Hash(R_{k+1})` and a random nonce at
-commit time and stores them as pending; the reveal burns `R_k` and advances
-the wallet.
+**Funds move one way:** a single `SignPaymentTx`. The wallet fetches the
+account's `seq`, builds the payment body (`seq + 1`), signs its hash with the
+key at index `seq` (whose root equals the stored `P`), and carries `next_root =
+WOTSRoot(seed, seq+1)` to rotate to. The chain verifies the signature against
+`P`, applies the transfers, then sets `P = next_root` and advances `seq`.
 
-**Wallets** store the preimages locally (`~/.sealstore-cli/wallets/`, one file
-per address); spend secrets are derived as `R_k = sha256("R" ‖ seed ‖ k)` and
-never leave your machine. Commands identify a wallet by its full address:
+**Wallets** store only the seed locally (`~/.sealstore-cli/wallets/`, one file
+per address); every WOTS key is derived deterministically from it and never
+leaves your machine. Commands identify a wallet by its full address:
 
 ```bash
 ./sealstore-cli wallet -                  # create a wallet (random seed)
 # → address: 9f86d08fb044…                # put this in genesis to fund it
-./sealstore-cli wallets                   # list wallets (address, step)
+./sealstore-cli wallets                   # list wallets (address)
 ```
 
-**Transfer** is the one-shot convenience: it commits and immediately reveals
-(they land in consecutive blocks, so the commitment is already on-chain
-before the spend secret becomes visible):
+**Transfer** signs and submits a single payment:
 
 ```bash
-./sealstore-cli transfer <from-address> <to-address> 10 1 1000000
-# → amount 10, fee 1, t_expire 1000000
+./sealstore-cli transfer <from-address> <to-address> 10 1
+# → amount 10, fee 1
 ./sealstore-cli account <to-address>      # balance=10 seq=0 P=<its address>
-./sealstore-cli account <from-address>    # balance, seq=1, P=<rotated>
+./sealstore-cli account <from-address>    # balance, seq=1, P=<rotated to next root>
 ```
 
-Or drive the two phases by hand:
-
-```bash
-# phase 1: commit (fee deducted; one active commit per account)
-./sealstore-cli pay_commit <from-address> <to-address> 10 1 1000000
-
-# phase 2: reveal the spend secret and execute the payment
-./sealstore-cli pay_reveal <from-address>
-```
-
-A commit that expires (no reveal before `t_expire`) is dead: its fee stays
-burned and the next `pay_commit` overrides it — the CLI clears the local
-pending state automatically once the chain no longer honours it.
-
-Replaying the reveal, reusing the old secret, or substituting the payee all
-fail — the commitment is consumed and `P` has rotated.
+Replaying a transaction (stale `seq`), reusing a spent key, or substituting the
+payee all fail — the signature binds the exact body and `P` has rotated.
 
 ## ✅ Tests
 

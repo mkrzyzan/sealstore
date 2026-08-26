@@ -1,0 +1,223 @@
+# WOTS-Signed Payment Scheme
+
+A concise specification of the Winternitz one-time signature (WOTS) based,
+account-only protocol for authorising payments without ECDSA-style public-key
+signatures.
+
+---
+
+## Overview
+
+Each payment is a **single signed transaction**: the wallet hashes the payment
+body and signs it with a WOTS one-time key derived deterministically from its
+seed. The chain verifies the signature against the account's stored WOTS root
+and, on success, rotates the account to the **next** WOTS root carried in the
+transaction — so the spent one-time key is burned the moment it is used.
+
+Unlike the hash-preimage commit–reveal scheme it replaces, no spend secret is
+revealed and no two-phase flow is needed: the signature alone is sufficient
+authorisation, and the body is bound by the signed hash (a miner cannot swap in
+a different payment, because the signature covers it).
+
+---
+
+## WOTS Parameters
+
+The scheme is parameterised so signature size and chunking can be tweaked:
+
+| Parameter   | Default | Meaning                                      |
+|-------------|---------|----------------------------------------------|
+| `HashLen`   | 32 B    | sha256 digest length / per-chain secret size |
+| `ChunkBits` | 4       | bits per message chunk (`w` in the literature) |
+
+Derived values (defaults in parentheses):
+
+```
+Base       = 1 << ChunkBits            (16)
+ChainLen   = Base - 1                  (15)   // hashes per chain, max chunk value
+n          = HashLen*8 / ChunkBits     (64)   // message chunks
+L2         = ceil(log_Base(n*ChainLen)) (3)   // checksum chunks
+numChains  = n + L2                    (67)
+SigLen     = numChains * HashLen       (2144 B)
+```
+
+The `L2`-chunk **checksum** (base-`Base` encoding of `sum(ChainLen - value)`
+over the message chunks) is mandatory: without it an attacker could take a
+valid signature and forge one for a different body by raising chunk values. It
+is included by `DefaultParams`.
+
+## Wallet Secrets (never on-chain)
+
+| Secret | Description |
+|--------|-------------|
+| `S` | Master seed, kept secret forever (the only thing the wallet stores) |
+| `sk_{k,j}` | `j`-th chain secret for the `k`-th key: `Hash("sealstore-wots-v1" \|\| S \|\| uvarint(k) \|\| uvarint(j))` |
+
+Every WOTS key pair is derived deterministically from `S` and the key index
+`k`, so the wallet needs no on-disk secret state beyond the seed and can re-derive
+the `k`-th key at any time.
+
+## Account State
+
+Each account has a stable, static identifier `A` — the **first WOTS root**
+derived from the owner's seed: `A = WOTSRoot(S, 0)` — 64 hex chars. Accounts
+are created lazily at the **first credit**: the account is keyed by `A` itself
+and its auth hash is seeded from the address, `P = A`. Only the wallet whose
+seed derives that root can spend, so the address is self-authenticating.
+
+```
+AccountState {
+  balance : uint64
+  seq     : uint64   // monotonically increasing; anti-replay and ordering
+  P       : bytes32  // current WOTS root = WOTSRoot(S, seq); seeded = A
+}
+```
+
+Note the invariant: at any moment `P = WOTSRoot(S, seq)` for the account's
+owner. On the first spend (`seq` 0→1) the signing key is index `0` (whose root
+equals `A` = the seeded `P`), and each spend advances `seq` by one and rotates
+`P` to the next index.
+
+## Receiving Funds (offline-compatible)
+
+Accounts come into existence in two ways, both without any action by the payee:
+
+1. **Genesis pre-credit** — accounts listed in the chain's genesis `app_state`
+   are created at `InitChain` (see below).
+2. **First payment** — a payment's transfer leg credits `A`; if the account
+   does not exist yet it is created on the spot, keyed by `A` with `P = A`.
+
+No WOTS key is required to receive; `A` is static and never changes, and later
+credits only add balance. Payee addresses must be valid addresses (64 lowercase
+hex chars) — the chain never invents a hash, since funds sent to an address
+whose seed nobody knows would be locked forever.
+
+## Genesis Pre-credit
+
+The cometbft `genesis.json` `app_state` carries pre-credited accounts, applied
+once at chain start (useful for spinning up test networks):
+
+```json
+"app_state": {
+  "accounts": [
+    {"address": "<64 hex chars>", "balance": 1000000}
+  ]
+}
+```
+
+Each account is created keyed by its address with `P` seeded from the address
+itself — spendable by exactly the wallet whose first WOTS root is that address.
+Malformed entries (bad address, malformed JSON) fail `InitChain`.
+
+---
+
+## Signing a Payment
+
+```
+SignPaymentTx {
+  payment_body : PaymentBody   // { from: A, seq, transfers, fee }
+  sig          : bytes[]       // WOTS signature over Hash(Encode(payment_body))
+  next_root    : bytes32       // WOTSRoot(S, seq+1) — rotation target
+}
+```
+
+**Signing** (wallet, key index `k = acct.seq`):
+
+```
+digest = Hash(Encode(payment_body))
+sig    = WOTSSign(S, k, digest)
+next   = WOTSRoot(S, k+1)
+```
+
+`WOTSSign` splits the digest into `n` `ChunkBits`-wide chunks plus `L2` checksum
+chunks; for each chunk value `v` it reveals `Hash^(ChainLen - v)(sk)` — a point
+partway up the chain that still reaches the public value.
+
+**Verification** (chain, against stored `P = WOTSRoot(S, seq)`):
+
+```
+digest = Hash(Encode(payment_body))
+assert WOTSVerify(P, digest, sig)
+```
+
+`WOTSVerify` needs no separate public key: it re-derives the chunk values from
+`digest`, walks each revealed chain value up `v` more hashes to reconstruct the
+per-chain public values, re-hashes them all, and requires the result to equal
+`P`. So the signature both proves knowledge of the key *and* pins the body it
+was made for.
+
+---
+
+## Processing a SignPaymentTx
+
+**Consensus validation pseudocode:**
+
+```
+validate_sign(tx, acct):
+  assert tx.payment_body.from == acct.id
+  for (to, amount) in transfers: assert valid_address(to)
+
+  // Replay protection
+  assert tx.payment_body.seq == acct.seq + 1
+
+  // Authorisation: WOTS signature must verify under the stored root
+  assert WOTSVerify(acct.P, Hash(Encode(tx.payment_body)), tx.sig)
+
+  // Balance check
+  total_cost = sum(amounts) + tx.payment_body.fee
+  assert acct.balance >= total_cost
+
+  // Apply transfers
+  acct.balance -= total_cost
+  for (to, amount) in transfers:
+      Accounts[to].balance += amount   // creates payee if absent (P = its address)
+
+  // Rotate to the next one-time key — the spent key is burned
+  acct.P    = tx.next_root
+  acct.seq += 1
+```
+
+---
+
+## Key Properties
+
+| Property | How achieved |
+|----------|--------------|
+| Static receiving address | `A` never changes; receiving requires no key |
+| No master secret reveal | Only partial chain values (`Hash^(ChainLen-v)(sk)`) are ever revealed; `S` stays off-chain |
+| One-time signature | Each key index is used for exactly one `seq`; the account rotates to `next_root` and the spent key cannot sign again |
+| Replacement-theft prevention | The signature covers `Hash(Encode(payment_body))`; a substituted body fails verification |
+| Replay protection | `seq` increments per successful spend |
+| Quantum resistance | Only `sha256` is used — a quantum computer halves hash strength (Grover) rather than breaking it |
+
+---
+
+## Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    participant Bob
+    participant Chain
+
+    Note over Bob: Derives key at index seq (root == P)<br/>digest = Hash(Encode(body))<br/>sig = WOTSSign(S, seq, digest)<br/>next = WOTSRoot(S, seq+1)
+
+    Bob->>Chain: SignPaymentTx(body, sig, next_root)
+    Chain->>Chain: WOTSVerify(P, digest, sig)<br/>Verify seq == acct.seq+1<br/>Apply transfers
+    Chain->>Chain: Rotate P := next_root, seq += 1
+    Note over Chain: Spent WOTS key is burned<br/>(P has rotated to the next root)
+```
+
+---
+
+## Threat Model Summary
+
+- **Signature forgery (raising chunk values):** Prevented by the checksum —
+  raising message values lowers the checksum, so no chain can be advanced.
+- **Replay attack:** Prevented — `seq` is single-use and `P` rotates on success.
+- **Replacement theft:** Prevented — the signature binds the exact payment body.
+- **Front-running (copy exact SignPaymentTx):** Harmless — copying the
+  transaction verbatim produces the same outcome for Bob.
+- **Master seed compromise:** Not mitigated by this protocol; `S` must be
+  protected off-chain.
+- **Spent-key reuse:** Prevented — each WOTS key index is single-use and the
+  chain refuses to rotate twice on the same `seq`.

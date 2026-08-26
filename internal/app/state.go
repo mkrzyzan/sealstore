@@ -82,14 +82,6 @@ func (m *SealStoreApp) FinalizeBlock(ctx context.Context, block *abcitypes.Reque
 
 	m.onGoingBlock = m.db.NewTransaction(true)
 
-	// Block clock (for commitment expiry): read the current height before any
-	// tx runs so all expiry checks in this block agree on the same value.
-	hcur, err := height(m.onGoingBlock)
-	if err != nil {
-		log.Printf("Error: reading height: %v", err)
-		hcur = 0
-	}
-
 	for i, rawTx := range block.Txs {
 		msg, perr := tx.Parse(rawTx)
 		var err error
@@ -97,12 +89,9 @@ func (m *SealStoreApp) FinalizeBlock(ctx context.Context, block *abcitypes.Reque
 			err = errors.New("unknown or malformed transaction")
 		} else {
 			switch mt := msg.(type) {
-			case *tx.PayCommitTx:
-				log.Printf("PayCommitTx: committing anonymous payment (%s)", mt.C)
-				err = m.processPayCommit(mt)
-			case *tx.PayRevealTx:
-				log.Printf("PayRevealTx: revealing payment for account (%s)", mt.Body.From)
-				err = m.processPayReveal(mt)
+			case *tx.SignPaymentTx:
+				log.Printf("SignPaymentTx: payment from account (%s)", mt.Body.From)
+				err = m.processSignPayment(mt)
 			default:
 				err = errors.New("unknown or malformed transaction")
 			}
@@ -114,12 +103,7 @@ func (m *SealStoreApp) FinalizeBlock(ctx context.Context, block *abcitypes.Reque
 		}
 
 		log.Printf("Accepted transaction index %v", i)
-		tsx[i] = &abcitypes.ExecTxResult{Info: "hola hola!"}
-	}
-
-	// Advance the block clock so the next block's expiry checks see hcur+1.
-	if err := bumpHeight(m.onGoingBlock, hcur); err != nil {
-		log.Printf("Error: writing height: %v", err)
+		tsx[i] = &abcitypes.ExecTxResult{Info: "accepted"}
 	}
 
 	return &abcitypes.ResponseFinalizeBlock{TxResults: tsx}, nil

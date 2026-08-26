@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,8 +14,7 @@ import (
 	"sealstore/internal/tx"
 )
 
-// hash returns the sha256 digest of b — the generic chain primitive. The
-// account scheme uses it for commitment payloads and the spend-secret check.
+// hash returns the sha256 digest of b — the generic chain primitive.
 func hash(b []byte) []byte {
 	h := sha256.Sum256(b)
 	return h[:]
@@ -24,11 +22,10 @@ func hash(b []byte) []byte {
 
 // ---- on-chain account state ----
 //
-// Account state and active-commit records are stored as small text blobs
-// ("<balance>|<seq>|<hex P>", "<hex C>|<fee>|<t_expire>") so both the ABCI app
-// and the standalone CLI (which keeps its own decoder, to stay independent of
-// the app package and its Badger dependency) can decode them with plain string
-// splitting.
+// Account state is stored as a small text blob ("<balance>|<seq>|<hex P>") so
+// both the ABCI app and the standalone CLI (which keeps its own decoder, to stay
+// independent of the app package and its Badger dependency) can decode it with
+// plain string splitting.
 
 // AccountState is the mutable on-chain state of one account.
 type AccountState struct {
@@ -66,50 +63,11 @@ func (a *AccountState) toString() string {
 	return fmt.Sprintf("%d|%d|%s", a.Balance, a.Seq, hex.EncodeToString(a.P[:]))
 }
 
-// ActiveCommit is the recorded, spend-bound commitment for one account.
-type ActiveCommit struct {
-	C    [32]byte
-	TMin uint64
-}
-
-func (c *ActiveCommit) fromString(s string) error {
-	parts := strings.Split(s, "|")
-	if len(parts) != 3 {
-		return fmt.Errorf("active: malformed state %q", s)
-	}
-	if len(parts[0]) != 64 {
-		return fmt.Errorf("active: bad C %q", parts[0])
-	}
-	cv, err := hex.DecodeString(parts[0])
-	if err != nil || len(cv) != 32 {
-		return fmt.Errorf("active: bad C %q", parts[0])
-	}
-	copy(c.C[:], cv)
-	c.TMin, err = strconv.ParseUint(parts[2], 10, 64)
-	if err != nil {
-		return fmt.Errorf("active: bad t_min %q", parts[2])
-	}
-	return nil
-}
-
-func (c *ActiveCommit) toString() string {
-	return fmt.Sprintf("%s|%d|%d", hex.EncodeToString(c.C[:]), c.TMin)
-}
-
 // ---- key namespaces ----
 
-const (
-	accountPrefix      = "a/"
-	activeCommitPrefix = "ac/"
-	heightKey          = "hgt"
-)
+const accountPrefix = "a/"
 
 func accountKey(acct []byte) []byte { return append([]byte(accountPrefix), acct...) }
-
-func activeKey(acct [32]byte) []byte { return append([]byte(activeCommitPrefix), acct[:]...) }
-
-// ChainID returns the chain identifier folded into every commitment.
-func ChainID() []byte { return []byte(tx.DefaultChainID) }
 
 // ---- reading / writing ----
 
@@ -147,45 +105,11 @@ func loadAccount(txn *badger.Txn, acct []byte) (*AccountState, error) {
 	return &a, nil
 }
 
-func loadActive(txn *badger.Txn, acct [32]byte) (*ActiveCommit, error) {
-	raw, ok, err := getStr(txn, activeKey(acct))
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, nil
-	}
-	var c ActiveCommit
-	if err := c.fromString(string(raw)); err != nil {
-		return nil, err
-	}
-	return &c, nil
-}
-
-// height reads the block-height clock. A missing entry is 0 (fresh chain);
-// only monotonicity matters, not the actual value.
-func height(txn *badger.Txn) (uint64, error) {
-	raw, ok, err := getStr(txn, []byte(heightKey))
-	if err != nil {
-		return 0, err
-	}
-	if !ok {
-		return 0, nil
-	}
-	h, _ := strconv.ParseUint(string(raw), 10, 64)
-	return h, nil
-}
-
-// bumpHeight writes h+1 so reveal-time expiry checks see a rising clock.
-func bumpHeight(txn *badger.Txn, h uint64) error {
-	return txn.Set([]byte(heightKey), []byte(strconv.FormatUint(h+1, 10)))
-}
-
 // ---- handlers (called from FinalizeBlock on the shared block txn) ----
 
 // credit adds amount to the account at address addr, creating the account on
 // its first credit: keyed by the address itself, with the auth hash P seeded
-// from the address bytes (the account's first hash). This is the only way
+// from the address bytes (the account's first WOTS root). This is the only way
 // accounts come into existence besides the genesis pre-credit.
 func credit(txn *badger.Txn, addr []byte, amount uint64) error {
 	a, err := loadAccount(txn, addr)
@@ -216,8 +140,8 @@ type genesisAccounts struct {
 
 // applyGenesis pre-credits the genesis accounts. It runs once from InitChain
 // on a fresh chain; each account is keyed by its address with P seeded from
-// the address itself, so whoever's wallet derives the address can spend the
-// balance. An empty or absent app_state is a no-op.
+// the address itself, so whoever's wallet derives that address (its first WOTS
+// root) can spend the balance. An empty or absent app_state is a no-op.
 func (m *SealStoreApp) applyGenesis(appState []byte) error {
 	if len(appState) == 0 {
 		return nil
@@ -242,23 +166,16 @@ func (m *SealStoreApp) applyGenesis(appState []byte) error {
 	return txn.Commit()
 }
 
-// processPayCommit reserves a spend: deducts the fee and records the active
-// commitment. At most one active (non-expired) commit may exist per account.
-func (m *SealStoreApp) processPayCommit(c *tx.PayCommitTx) error {
-
-	ac := &ActiveCommit{C: c.C, TMin: c.TMin}
-	return m.onGoingBlock.Set(activeKey(c.C), []byte(ac.toString()))
-}
-
-// processPayReveal authorises the payment. It recomputes the commitment from the
-// revealed body and requires an exact match, verifies the spend secret, then
-// applies the transfers and consumes the commitment.
-func (m *SealStoreApp) processPayReveal(r *tx.PayRevealTx) error {
-	acct := r.Body.From
+// processSignPayment authorises and applies a WOTS-signed payment. It verifies
+// the signature against the account's current auth hash P (which is the current
+// WOTS root), applies the transfers, then rotates P to the NextRoot carried in
+// the transaction so the spent one-time key cannot be reused.
+func (m *SealStoreApp) processSignPayment(s *tx.SignPaymentTx) error {
+	acct := s.Body.From
 	if _, err := tx.ParseAddress(acct); err != nil {
 		return err
 	}
-	for _, tr := range r.Body.Transfers {
+	for _, tr := range s.Body.Transfers {
 		if _, err := tx.ParseAddress(tr.To); err != nil {
 			return err
 		}
@@ -268,70 +185,43 @@ func (m *SealStoreApp) processPayReveal(r *tx.PayRevealTx) error {
 		return err
 	}
 	if state == nil {
-		return errors.New("reveal: account does not exist")
+		return errors.New("sign: account does not exist")
 	}
 
-	// Recompute the commitment and require an exact match against what was
-	// committed — a substituted body cannot satisfy the pre-recorded C.
-	cExpected := tx.CommitHash(ChainID(), acct, r.Body, r.PNext, r.N, r.TExpire)
-
-	var stored *ActiveCommit
-	m.db.View(func(txn *badger.Txn) error {
-		stored, err = loadActive(txn, cExpected)
-		return nil
-	})
-
-	if err != nil {
-		return err
-	}
-	if stored == nil {
-		return errors.New("reveal: no active commit")
+	// Replay / ordering: the sequence must be exactly one past the stored one.
+	if s.Body.Seq != state.Seq+1 {
+		return errors.New("sign: sequence out of order or replay")
 	}
 
-	h, err := height(m.onGoingBlock)
-	if err != nil {
-		return err
-	}
-	if h < stored.TMin {
-		return errors.New("reveal: commitment not yet valid")
+	// Authorisation: the WOTS signature must verify under the stored root.
+	if !tx.DefaultParams().WOTSVerify(state.P, tx.PayHash(s.Body), s.Sig) {
+		return errors.New("sign: WOTS signature does not verify")
 	}
 
-	// Authorisation: knowledge of the current spend secret.
-	if !bytes.Equal(hash(r.RCurrent[:]), state.P[:]) {
-		return errors.New("reveal: spend secret does not authorize (bad R_current)")
-	}
-
-	// Replay / ordering.
-	if !bytes.Equal(r.Body.From, acct) || r.Body.Seq != state.Seq+1 {
-		return errors.New("reveal: sequence out of order or replay")
-	}
-
-	// Balance check (the fee was already charged at commit).
+	// Balance check.
 	var total uint64
-	for _, tr := range r.Body.Transfers {
+	for _, tr := range s.Body.Transfers {
 		total += tr.Amount
 	}
+	total += s.Body.Fee
 	if state.Balance < total {
-		return errors.New("reveal: insufficient balance")
+		return errors.New("sign: insufficient balance")
 	}
 
-	// Debit the payer (the fee was already charged at commit).
+	// Debit the payer (transfers + fee).
 	state.Balance -= total
 
 	// Credit each payee; a payee receiving for the first time has its account
 	// created (keyed by address, P seeded from the address itself).
-	for _, tr := range r.Body.Transfers {
+	for _, tr := range s.Body.Transfers {
 		if err := credit(m.onGoingBlock, tr.To, tr.Amount); err != nil {
 			return err
 		}
 	}
 
-	// Key rotation + replay protection.
-	state.P = r.PNext
+	// Rotate to the next WOTS root and advance the sequence counter; the spent
+	// one-time key is now burned.
+	state.P = s.NextRoot
 	state.Seq += 1
-	if err := m.onGoingBlock.Set(accountKey(acct), []byte(state.toString())); err != nil {
-		return err
-	}
-	// Consume the commitment — it cannot be replayed.
-	return m.onGoingBlock.Delete(activeKey(cExpected))
+	return m.onGoingBlock.Set(accountKey(acct), []byte(state.toString()))
 }
