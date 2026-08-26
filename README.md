@@ -20,8 +20,10 @@ rotates to a fresh WOTS root afterward, so nothing reusable is ever exposed.
 A **WOTS key** is a set of hash chains. The wallet derives the `k`-th key
 deterministically from its seed; its **root** (the hash of all the chains'
 public values) is what the chain stores as the account's auth hash `P`. To pay,
-the wallet signs the hash of the payment body with the key whose root equals the
-account's current `P`, and carries the **next** root to rotate to.
+the wallet signs the hash of the payment body **and** the next root with the key
+whose root equals the account's current `P`, and carries the **next** root to
+rotate to. The signature binds the rotation target too, so it cannot be swapped
+out.
 
 - **WOTS parameters** are tunable (`HashLen`, `ChunkBits`); the defaults sign a
   32-byte digest in 4-bit chunks: 64 message chunks + 3 checksum chunks = 67
@@ -112,10 +114,13 @@ invents a hash, since funds sent to a hash whose seed nobody knows would be
 locked forever.
 
 **Funds move one way:** a single `SignPaymentTx`. The wallet fetches the
-account's `seq`, builds the payment body (`seq + 1`), signs its hash with the
-key at index `seq` (whose root equals the stored `P`), and carries `next_root =
-WOTSRoot(seed, seq+1)` to rotate to. The chain verifies the signature against
-`P`, applies the transfers, then sets `P = next_root` and advances `seq`.
+account's `seq`, builds the payment body (`seq + 1`), and signs the hash of the
+body **plus** `next_root` with the key at index `seq` (whose root equals the
+stored `P`), carrying `next_root = WOTSRoot(seed, seq+1)` to rotate to. Because
+`next_root` is inside the signed digest, it is authenticated by the signature —
+an attacker cannot substitute a garbage root to lock the account. The chain
+verifies the signature against `P`, applies the transfers, then sets `P =
+next_root` and advances `seq`.
 
 **Wallets** store only the seed locally (`~/.sealstore-cli/wallets/`, one file
 per address); every WOTS key is derived deterministically from it and never

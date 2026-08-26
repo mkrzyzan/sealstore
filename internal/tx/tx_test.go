@@ -105,10 +105,11 @@ func TestRoundTripSignPayment(t *testing.T) {
 	params := DefaultParams()
 	seed := []byte("some-seed")
 	body := Payment{From: []byte(hexAddr(0xaa)), Seq: 1, Transfers: []Transfer{{To: []byte(hexAddr(0xbb)), Amount: 10}}, Fee: 5}
+	next := params.WOTSRoot(seed, 1)
 	in := &SignPaymentTx{
 		Body:     body,
-		Sig:      params.WOTSSign(seed, 0, PayHash(body)),
-		NextRoot: params.WOTSRoot(seed, 1),
+		Sig:      params.WOTSSign(seed, 0, SignDigest(body, next)),
+		NextRoot: next,
 	}
 
 	out, err := Parse(in.Marshal())

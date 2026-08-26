@@ -8,14 +8,24 @@ scheme. This supersedes the previous commit–reveal scheme, which was removed.
 A malicious miner who sees a broadcast `SignPaymentTx` cannot substitute their
 own transaction:
 
-1. **The signature binds the exact body.** The WOTS signature is computed over
-   `Hash(Encode(payment_body))`. Any change to `from`, `seq`, `transfers`, or
-   `fee` changes the signed digest, and SHA-256 preimage resistance means the
-   attacker cannot produce a valid signature for a different body (they would
-   need the account's WOTS secret for this key index).
+1. **The signature binds the exact body and rotation target.** The WOTS
+   signature is computed over `Hash(Encode(payment_body) || next_root)`. Any
+   change to `from`, `seq`, `transfers`, `fee`, **or `next_root`** changes the
+   signed digest, and SHA-256 preimage resistance means the attacker cannot
+   produce a valid signature for a different message (they would need the
+   account's WOTS secret for this key index).
 2. **Verification needs no separate public key.** The chain reconstructs the
    per-chain public values from the signature and requires them to hash to the
    stored root `P`; a substituted body fails this check.
+
+## Why the rotation target cannot be swapped
+
+`next_root` is folded into the signed digest, so it is authenticated by the
+signature just like the body. An attacker who sees a valid `SignPaymentTx`
+cannot replace `next_root` with garbage and rebroadcast — that would change the
+digest and the signature would no longer verify. Without this, an attacker could
+trick the chain into rotating `P` to an unknown root and permanently lock the
+account; the signed digest closes that hole.
 
 ## Why a spent key cannot be reused
 

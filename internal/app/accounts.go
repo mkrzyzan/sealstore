@@ -193,8 +193,10 @@ func (m *SealStoreApp) processSignPayment(s *tx.SignPaymentTx) error {
 		return errors.New("sign: sequence out of order or replay")
 	}
 
-	// Authorisation: the WOTS signature must verify under the stored root.
-	if !tx.DefaultParams().WOTSVerify(state.P, tx.PayHash(s.Body), s.Sig) {
+	// Authorisation: the WOTS signature must verify under the stored root. It
+	// signs the body and the NextRoot together, so a substituted NextRoot (that
+	// could otherwise lock the account) also fails.
+	if !tx.DefaultParams().WOTSVerify(state.P, tx.SignDigest(s.Body, s.NextRoot), s.Sig) {
 		return errors.New("sign: WOTS signature does not verify")
 	}
 

@@ -343,10 +343,11 @@ func (c *Cli) Transfer(fromAddr, toAddr, amountStr, feeStr string) error {
 	}
 	params := tx.DefaultParams()
 	index := a.Seq // the current WOTS root (index a.Seq) is what P holds
+	nextRoot := params.WOTSRoot([]byte(w.Seed), index+1)
 	msg := &tx.SignPaymentTx{
 		Body:     body,
-		Sig:      params.WOTSSign([]byte(w.Seed), index, tx.PayHash(body)),
-		NextRoot: params.WOTSRoot([]byte(w.Seed), index+1),
+		Sig:      params.WOTSSign([]byte(w.Seed), index, tx.SignDigest(body, nextRoot)),
+		NextRoot: nextRoot,
 	}
 	if err := c.broadcast(types.Tx(msg.Marshal())); err != nil {
 		return fmt.Errorf("transfer: %w", err)

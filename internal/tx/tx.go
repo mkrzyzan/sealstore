@@ -190,10 +190,23 @@ func EncodePayment(p Payment) []byte {
 	return buf[:n]
 }
 
-// PayHash is the hash of the canonical payment body — the message a WOTS
-// signature signs.
+// PayHash is the hash of the canonical payment body.
 func PayHash(p Payment) [32]byte {
 	return sha256.Sum256(EncodePayment(p))
+}
+
+// SignDigest is the message a WOTS signature actually signs: the canonical
+// payment body and the NextRoot it rotates to, hashed together. Binding the
+// rotation target into the signed digest prevents an attacker from taking a
+// valid signed payment and substituting a different NextRoot (e.g. garbage
+// that would lock the account forever); any change to the body or NextRoot
+// invalidates the signature.
+func SignDigest(p Payment, nextRoot [32]byte) [32]byte {
+	body := EncodePayment(p)
+	buf := make([]byte, 0, len(body)+hashLen)
+	buf = append(buf, body...)
+	buf = append(buf, nextRoot[:]...)
+	return sha256.Sum256(buf)
 }
 
 // varintSize returns an upper bound for the encoded size of v.

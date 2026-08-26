@@ -116,7 +116,7 @@ Malformed entries (bad address, malformed JSON) fail `InitChain`.
 ```
 SignPaymentTx {
   payment_body : PaymentBody   // { from: A, seq, transfers, fee }
-  sig          : bytes[]       // WOTS signature over Hash(Encode(payment_body))
+  sig          : bytes[]       // WOTS signature over the signed digest (below)
   next_root    : bytes32       // WOTSRoot(S, seq+1) — rotation target
 }
 ```
@@ -124,7 +124,7 @@ SignPaymentTx {
 **Signing** (wallet, key index `k = acct.seq`):
 
 ```
-digest = Hash(Encode(payment_body))
+digest = Hash(Encode(payment_body) || next_root)   // signed digest binds body AND rotation target
 sig    = WOTSSign(S, k, digest)
 next   = WOTSRoot(S, k+1)
 ```
@@ -133,18 +133,24 @@ next   = WOTSRoot(S, k+1)
 chunks; for each chunk value `v` it reveals `Hash^(ChainLen - v)(sk)` — a point
 partway up the chain that still reaches the public value.
 
+The signed digest includes `next_root`, so the rotation target is authenticated
+by the signature. This prevents an attacker from taking a valid signed payment
+and substituting a different `next_root` (e.g. garbage that would lock the
+account forever): any change to the body **or** to `next_root` invalidates the
+signature.
+
 **Verification** (chain, against stored `P = WOTSRoot(S, seq)`):
 
 ```
-digest = Hash(Encode(payment_body))
+digest = Hash(Encode(payment_body) || next_root)
 assert WOTSVerify(P, digest, sig)
 ```
 
 `WOTSVerify` needs no separate public key: it re-derives the chunk values from
 `digest`, walks each revealed chain value up `v` more hashes to reconstruct the
 per-chain public values, re-hashes them all, and requires the result to equal
-`P`. So the signature both proves knowledge of the key *and* pins the body it
-was made for.
+`P`. So the signature both proves knowledge of the key *and* pins the exact body
+and rotation target it was made for.
 
 ---
 
@@ -160,8 +166,9 @@ validate_sign(tx, acct):
   // Replay protection
   assert tx.payment_body.seq == acct.seq + 1
 
-  // Authorisation: WOTS signature must verify under the stored root
-  assert WOTSVerify(acct.P, Hash(Encode(tx.payment_body)), tx.sig)
+  // Authorisation: WOTS signature must verify under the stored root; it
+  // signs the body and next_root together
+  assert WOTSVerify(acct.P, Hash(Encode(tx.payment_body) || tx.next_root), tx.sig)
 
   // Balance check
   total_cost = sum(amounts) + tx.payment_body.fee
@@ -186,7 +193,8 @@ validate_sign(tx, acct):
 | Static receiving address | `A` never changes; receiving requires no key |
 | No master secret reveal | Only partial chain values (`Hash^(ChainLen-v)(sk)`) are ever revealed; `S` stays off-chain |
 | One-time signature | Each key index is used for exactly one `seq`; the account rotates to `next_root` and the spent key cannot sign again |
-| Replacement-theft prevention | The signature covers `Hash(Encode(payment_body))`; a substituted body fails verification |
+| Replacement-theft prevention | The signature covers `Hash(Encode(payment_body) \|\| next_root)`; a substituted body or rotation target fails verification |
+| Rotation-target authentication | `next_root` is inside the signed digest, so an attacker cannot swap in a garbage root to lock the account |
 | Replay protection | `seq` increments per successful spend |
 | Quantum resistance | Only `sha256` is used — a quantum computer halves hash strength (Grover) rather than breaking it |
 
@@ -199,7 +207,7 @@ sequenceDiagram
     participant Bob
     participant Chain
 
-    Note over Bob: Derives key at index seq (root == P)<br/>digest = Hash(Encode(body))<br/>sig = WOTSSign(S, seq, digest)<br/>next = WOTSRoot(S, seq+1)
+    Note over Bob: Derives key at index seq (root == P)<br/>digest = Hash(Encode(body) ‖ next_root)<br/>sig = WOTSSign(S, seq, digest)<br/>next = WOTSRoot(S, seq+1)
 
     Bob->>Chain: SignPaymentTx(body, sig, next_root)
     Chain->>Chain: WOTSVerify(P, digest, sig)<br/>Verify seq == acct.seq+1<br/>Apply transfers
@@ -215,6 +223,7 @@ sequenceDiagram
   raising message values lowers the checksum, so no chain can be advanced.
 - **Replay attack:** Prevented — `seq` is single-use and `P` rotates on success.
 - **Replacement theft:** Prevented — the signature binds the exact payment body.
+- **Rotation-target substitution:** Prevented — `next_root` is part of the signed digest, so an attacker cannot replace it with garbage to lock the account.
 - **Front-running (copy exact SignPaymentTx):** Harmless — copying the
   transaction verbatim produces the same outcome for Bob.
 - **Master seed compromise:** Not mitigated by this protocol; `S` must be

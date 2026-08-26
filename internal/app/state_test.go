@@ -95,10 +95,11 @@ func signedTx(seed string, seq uint64, transfers []tx.Transfer, fee uint64) []by
 	body := tx.Payment{From: []byte(from), Seq: seq, Transfers: transfers, Fee: fee}
 	params := tx.DefaultParams()
 	index := seq - 1
+	next := params.WOTSRoot([]byte(seed), index+1)
 	msg := &tx.SignPaymentTx{
 		Body:     body,
-		Sig:      params.WOTSSign([]byte(seed), index, tx.PayHash(body)),
-		NextRoot: params.WOTSRoot([]byte(seed), index+1),
+		Sig:      params.WOTSSign([]byte(seed), index, tx.SignDigest(body, next)),
+		NextRoot: next,
 	}
 	return msg.Marshal()
 }
@@ -402,5 +403,35 @@ func TestSignPaymentOutOfOrderSeq(t *testing.T) {
 	// Seq 2 when the account is still at 0 is out of order.
 	if code := applyCode(t, app, signedTx("bob-seed", 2, []tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)); code == 0 {
 		t.Fatal("out-of-order signed tx accepted, want rejection")
+	}
+}
+
+func TestSignPaymentTamperedNextRootRejected(t *testing.T) {
+	// The NextRoot is bound into the signed digest, so an attacker cannot take a
+	// valid signed payment and substitute a garbage NextRoot to lock the account.
+	app := newTestApp(t)
+	bob := addrFor("bob-seed")
+	carol := addrFor("carol-seed")
+	initChain(t, app, genesisFor(bob, 100))
+
+	raw := signedTx("bob-seed", 1, []tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	msg, err := tx.Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	st := msg.(*tx.SignPaymentTx)
+	evil := *st
+	evil.NextRoot = [32]byte{0xde, 0xad, 0xbe, 0xef} // garbage, not a real next root
+	if code := applyCode(t, app, evil.Marshal()); code == 0 {
+		t.Fatal("signed tx with tampered NextRoot accepted, want rejection")
+	}
+
+	// The account must be untouched (still at seq 0, spendable by its own wallet).
+	b := accountState(t, app, bob)
+	if b.Seq != 0 {
+		t.Errorf("bob seq = %d after tampered tx, want 0 (account locked?)", b.Seq)
+	}
+	if b.P != wotsRoot("bob-seed", 0) {
+		t.Errorf("bob P = %x, want %x (must not have rotated)", b.P, wotsRoot("bob-seed", 0))
 	}
 }
