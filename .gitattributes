@@ -1,0 +1,2 @@
+# Collapse Protobuf files in PRs and suppress local diffs
+*.pb.go linguist-generated=true -diff -merge

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 
 	abcitypes "github.com/cometbft/cometbft/abci/types"
 	"github.com/dgraph-io/badger/v3"
+	"google.golang.org/protobuf/proto"
 
 	"sealstore/internal/tx"
 )
@@ -90,18 +92,22 @@ func initChain(t *testing.T, app *SealStoreApp, appState string) {
 // signedTx builds a WOTS-signed SignPaymentTx from the wallet `seed`: the body
 // sequence is `seq` and the signing key index is seq-1 (the account's current
 // WOTS root at index seq-1 must equal the stored P).
-func signedTx(seed string, seq uint64, transfers []tx.Transfer, fee uint64) []byte {
+func signedTx(seed string, seq uint64, transfers []*tx.Transfer, fee uint64) []byte {
 	from := addrFor(seed)
-	body := tx.Payment{From: []byte(from), Seq: seq, Transfers: transfers, Fee: fee}
+	body := &tx.Payment{From: []byte(from), Seq: seq, Transfers: transfers, Fee: fee}
 	params := tx.DefaultParams()
 	index := seq - 1
 	next := params.WOTSRoot([]byte(seed), index+1)
 	msg := &tx.SignPaymentTx{
 		Body:     body,
-		Sig:      params.WOTSSign([]byte(seed), index, tx.SignDigest(body, next)),
-		NextRoot: next,
+		Sig:      params.WOTSSign([]byte(seed), index, tx.SignDigest(body, next[:])),
+		NextRoot: next[:],
 	}
-	return msg.Marshal()
+	raw, err := tx.EncodeTx(msg)
+	if err != nil {
+		panic(err)
+	}
+	return raw
 }
 
 // validSignTxs returns a single well-formed signed payment tx from the wallet at
@@ -109,7 +115,7 @@ func signedTx(seed string, seq uint64, transfers []tx.Transfer, fee uint64) []by
 // successful Parse.
 func validSignTxs(seed string) [][]byte {
 	to := addrFor("payee-seed")
-	transfers := []tx.Transfer{{To: []byte(to), Amount: 1}}
+	transfers := []*tx.Transfer{{To: []byte(to), Amount: 1}}
 	return [][]byte{signedTx(seed, 1, transfers, 0)}
 }
 
@@ -130,12 +136,8 @@ func TestIsValid(t *testing.T) {
 
 	invalid := [][]byte{
 		nil,
-		[]byte("nonsense"),                       // invalid type tag
-		[]byte{byte(tx.TxSignPayment)},           // tag only, no payload
-		[]byte{byte(tx.TxSignPayment), 0x01, 'k'}, // body but truncated signature
-		[]byte{byte(tx.TxCommit), 0x01, 'k'},     // removed seal tag must stay unknown
-		[]byte{byte(tx.TxReveal), 0x01, 'k'},     // removed seal tag must stay unknown
-		[]byte{byte(tx.TxTransfer), 0x01, 'k'},   // removed transfer tag must stay unknown
+		[]byte("nonsense"),             // not a valid protobuf transaction
+		[]byte{0x0a, 0x02, 0x00, 0x00}, // truncated embedded SignPaymentTx
 	}
 	for _, raw := range invalid {
 		if code := app.isValid(raw); code == 0 {
@@ -148,9 +150,8 @@ func TestMalformedRejected(t *testing.T) {
 	app := newTestApp(t)
 
 	for _, raw := range [][]byte{
-		[]byte("nonsense"),                      // invalid type tag
-		[]byte{byte(tx.TxSignPayment)},          // tag only, no payload
-		[]byte{byte(tx.TxSignPayment), 0x05, 'k'}, // acct length prefix exceeds remaining
+		[]byte("nonsense"),             // not a valid protobuf transaction
+		[]byte{0x0a, 0x02, 0x00, 0x00}, // truncated embedded SignPaymentTx
 	} {
 		if resp := apply(t, app, raw); resp.TxResults[0].Code == 0 {
 			t.Errorf("malformed tx %x: code = 0, want nonzero", raw)
@@ -184,17 +185,17 @@ func TestCheckTxValidates(t *testing.T) {
 	}
 }
 
-func accountState(t *testing.T, app *SealStoreApp, addr string) AccountState {
+func accountState(t *testing.T, app *SealStoreApp, addr string) *AccountState {
 	t.Helper()
 	q := query(t, app, acctKey(addr))
 	if q.Log != "exists" {
 		t.Fatalf("account %q missing: %q", addr, q.Log)
 	}
-	var a AccountState
-	if err := a.fromString(string(q.Value)); err != nil {
+	got, err := unmarshalAccount(q.Value)
+	if err != nil {
 		t.Fatalf("account %q decode: %v", addr, err)
 	}
-	return a
+	return got
 }
 
 func TestInitChainPreCredits(t *testing.T) {
@@ -207,7 +208,8 @@ func TestInitChainPreCredits(t *testing.T) {
 	if a.Balance != 1000000 || a.Seq != 0 {
 		t.Errorf("alice = %d/%d, want 1000000/0", a.Balance, a.Seq)
 	}
-	if a.P != wotsRoot("alice-seed", 0) {
+	aliceRoot := wotsRoot("alice-seed", 0)
+	if !bytes.Equal(a.P, aliceRoot[:]) {
 		t.Errorf("alice P = %x, want her first WOTS root", a.P)
 	}
 	b := accountState(t, app, bob)
@@ -216,7 +218,7 @@ func TestInitChainPreCredits(t *testing.T) {
 	}
 
 	// A pre-credited account is immediately spendable via a WOTS-signed payment.
-	if code := applyCode(t, app, signedTx("alice-seed", 1, []tx.Transfer{{To: []byte(bob), Amount: 7}}, 1)); code != 0 {
+	if code := applyCode(t, app, signedTx("alice-seed", 1, []*tx.Transfer{{To: []byte(bob), Amount: 7}}, 1)); code != 0 {
 		t.Fatalf("spend from genesis account rejected: code = %d", code)
 	}
 	b2 := accountState(t, app, bob)
@@ -266,7 +268,7 @@ func TestSignPaymentOpensPayeeAccount(t *testing.T) {
 
 	// Bob pays carol; the credit lazily creates her account keyed by her
 	// address, with P seeded from the address itself.
-	if code := applyCode(t, app, signedTx("bob-seed", 1, []tx.Transfer{{To: []byte(carol), Amount: 10}}, 0)); code != 0 {
+	if code := applyCode(t, app, signedTx("bob-seed", 1, []*tx.Transfer{{To: []byte(carol), Amount: 10}}, 0)); code != 0 {
 		t.Fatalf("sign code = %d, want 0", code)
 	}
 
@@ -277,8 +279,9 @@ func TestSignPaymentOpensPayeeAccount(t *testing.T) {
 	if ca.Seq != 0 {
 		t.Errorf("carol seq = %d, want 0", ca.Seq)
 	}
-	if ca.P != wotsRoot("carol-seed", 0) {
-		t.Errorf("carol P = %x, want %x (seeded from her address)", ca.P, wotsRoot("carol-seed", 0))
+	caRoot := wotsRoot("carol-seed", 0)
+	if !bytes.Equal(ca.P, caRoot[:]) {
+		t.Errorf("carol P = %x, want %x (seeded from her address)", ca.P, caRoot)
 	}
 }
 
@@ -289,7 +292,7 @@ func TestSignPaymentBadPayeeRejected(t *testing.T) {
 
 	// A payment leg to a non-address is rejected at FinalizeBlock: the chain
 	// never invents a hash (funds could lock forever).
-	if code := applyCode(t, app, signedTx("bob-seed", 1, []tx.Transfer{{To: []byte("bob"), Amount: 1}}, 0)); code == 0 {
+	if code := applyCode(t, app, signedTx("bob-seed", 1, []*tx.Transfer{{To: []byte("bob"), Amount: 1}}, 0)); code == 0 {
 		t.Fatal("payment to bad payee accepted, want rejection")
 	}
 	if q := query(t, app, []byte("a/bob")); q.Log != "key does not exist" {
@@ -303,7 +306,7 @@ func TestSignPaymentHappyPathRotatesAndApplies(t *testing.T) {
 	carol := addrFor("carol-seed")
 	initChain(t, app, genesisFor(bob, 100))
 
-	if code := applyCode(t, app, signedTx("bob-seed", 1, []tx.Transfer{{To: []byte(carol), Amount: 10}}, 5)); code != 0 {
+	if code := applyCode(t, app, signedTx("bob-seed", 1, []*tx.Transfer{{To: []byte(carol), Amount: 10}}, 5)); code != 0 {
 		t.Fatalf("sign code = %d, want 0", code)
 	}
 
@@ -314,8 +317,9 @@ func TestSignPaymentHappyPathRotatesAndApplies(t *testing.T) {
 	if b.Seq != 1 {
 		t.Errorf("bob seq = %d, want 1", b.Seq)
 	}
-	if b.P != wotsRoot("bob-seed", 1) {
-		t.Errorf("bob P = %x, want %x (rotated to next WOTS root)", b.P, wotsRoot("bob-seed", 1))
+	bRoot := wotsRoot("bob-seed", 1)
+	if !bytes.Equal(b.P, bRoot[:]) {
+		t.Errorf("bob P = %x, want %x (rotated to next WOTS root)", b.P, bRoot)
 	}
 	ca := accountState(t, app, carol)
 	if ca.Balance != 10 {
@@ -329,7 +333,7 @@ func TestSignPaymentReplayRejected(t *testing.T) {
 	carol := addrFor("carol-seed")
 	initChain(t, app, genesisFor(bob, 100))
 
-	txBytes := signedTx("bob-seed", 1, []tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	txBytes := signedTx("bob-seed", 1, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
 	if code := applyCode(t, app, txBytes); code != 0 {
 		t.Fatalf("first spend code = %d, want 0", code)
 	}
@@ -345,18 +349,21 @@ func TestSignPaymentWrongSignatureRejected(t *testing.T) {
 	carol := addrFor("carol-seed")
 	initChain(t, app, genesisFor(bob, 100))
 
-	raw := signedTx("bob-seed", 1, []tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	raw := signedTx("bob-seed", 1, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
 	// Corrupt the signature bytes in the marshaled form: find the sig length
 	// prefix and flip a byte inside the sig.
-	msg, err := tx.Parse(raw)
+	st, err := tx.Parse(raw)
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	st := msg.(*tx.SignPaymentTx)
-	bad := *st
+	bad := proto.Clone(st).(*tx.SignPaymentTx)
 	bad.Sig = append([]byte(nil), st.Sig...)
 	bad.Sig[0] ^= 0xff
-	if code := applyCode(t, app, bad.Marshal()); code == 0 {
+	badRaw, err := tx.EncodeTx(bad)
+	if err != nil {
+		t.Fatalf("EncodeTx: %v", err)
+	}
+	if code := applyCode(t, app, badRaw); code == 0 {
 		t.Fatal("signed tx with corrupted signature accepted, want rejection")
 	}
 }
@@ -369,16 +376,19 @@ func TestSignPaymentTamperedBodyRejected(t *testing.T) {
 
 	// Sign a payment of 1, then substitute the payee amount in the body without
 	// re-signing: the signature no longer verifies against the stored root.
-	raw := signedTx("bob-seed", 1, []tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
-	msg, err := tx.Parse(raw)
+	raw := signedTx("bob-seed", 1, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	st, err := tx.Parse(raw)
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	st := msg.(*tx.SignPaymentTx)
-	evil := *st
-	evil.Body = st.Body
-	evil.Body.Transfers = []tx.Transfer{{To: []byte(carol), Amount: 999}}
-	if code := applyCode(t, app, evil.Marshal()); code == 0 {
+	evil := proto.Clone(st).(*tx.SignPaymentTx)
+	evil.Body = proto.Clone(st.Body).(*tx.Payment)
+	evil.Body.Transfers = []*tx.Transfer{{To: []byte(carol), Amount: 999}}
+	evilRaw, err := tx.EncodeTx(evil)
+	if err != nil {
+		t.Fatalf("EncodeTx: %v", err)
+	}
+	if code := applyCode(t, app, evilRaw); code == 0 {
 		t.Fatal("signed tx with tampered body accepted, want rejection")
 	}
 }
@@ -389,7 +399,7 @@ func TestSignPaymentInsufficientBalance(t *testing.T) {
 	carol := addrFor("carol-seed")
 	initChain(t, app, genesisFor(bob, 10))
 
-	if code := applyCode(t, app, signedTx("bob-seed", 1, []tx.Transfer{{To: []byte(carol), Amount: 11}}, 0)); code == 0 {
+	if code := applyCode(t, app, signedTx("bob-seed", 1, []*tx.Transfer{{To: []byte(carol), Amount: 11}}, 0)); code == 0 {
 		t.Fatal("payment exceeding balance accepted, want rejection")
 	}
 }
@@ -401,7 +411,7 @@ func TestSignPaymentOutOfOrderSeq(t *testing.T) {
 	initChain(t, app, genesisFor(bob, 100))
 
 	// Seq 2 when the account is still at 0 is out of order.
-	if code := applyCode(t, app, signedTx("bob-seed", 2, []tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)); code == 0 {
+	if code := applyCode(t, app, signedTx("bob-seed", 2, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)); code == 0 {
 		t.Fatal("out-of-order signed tx accepted, want rejection")
 	}
 }
@@ -414,15 +424,18 @@ func TestSignPaymentTamperedNextRootRejected(t *testing.T) {
 	carol := addrFor("carol-seed")
 	initChain(t, app, genesisFor(bob, 100))
 
-	raw := signedTx("bob-seed", 1, []tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
-	msg, err := tx.Parse(raw)
+	raw := signedTx("bob-seed", 1, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	st, err := tx.Parse(raw)
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	st := msg.(*tx.SignPaymentTx)
-	evil := *st
-	evil.NextRoot = [32]byte{0xde, 0xad, 0xbe, 0xef} // garbage, not a real next root
-	if code := applyCode(t, app, evil.Marshal()); code == 0 {
+	evil := proto.Clone(st).(*tx.SignPaymentTx)
+	evil.NextRoot = []byte{0xde, 0xad, 0xbe, 0xef} // garbage, not a real next root
+	evilRaw, err := tx.EncodeTx(evil)
+	if err != nil {
+		t.Fatalf("EncodeTx: %v", err)
+	}
+	if code := applyCode(t, app, evilRaw); code == 0 {
 		t.Fatal("signed tx with tampered NextRoot accepted, want rejection")
 	}
 
@@ -431,7 +444,8 @@ func TestSignPaymentTamperedNextRootRejected(t *testing.T) {
 	if b.Seq != 0 {
 		t.Errorf("bob seq = %d after tampered tx, want 0 (account locked?)", b.Seq)
 	}
-	if b.P != wotsRoot("bob-seed", 0) {
-		t.Errorf("bob P = %x, want %x (must not have rotated)", b.P, wotsRoot("bob-seed", 0))
+	bRoot := wotsRoot("bob-seed", 0)
+	if !bytes.Equal(b.P, bRoot[:]) {
+		t.Errorf("bob P = %x, want %x (must not have rotated)", b.P, bRoot)
 	}
 }

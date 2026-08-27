@@ -21,12 +21,10 @@ type SealStoreApp struct {
 }
 
 func (m *SealStoreApp) Info(ctx context.Context, info *abcitypes.RequestInfo) (*abcitypes.ResponseInfo, error) {
-	//TODO implement me
 	return &abcitypes.ResponseInfo{}, nil
 }
 
 func (m *SealStoreApp) Query(ctx context.Context, query *abcitypes.RequestQuery) (*abcitypes.ResponseQuery, error) {
-	//TODO implement me
 	resp := abcitypes.ResponseQuery{Key: query.Data}
 
 	dbErr := m.db.View(func(txn *badger.Txn) error {
@@ -53,7 +51,6 @@ func (m *SealStoreApp) Query(ctx context.Context, query *abcitypes.RequestQuery)
 }
 
 func (m *SealStoreApp) CheckTx(ctx context.Context, tx *abcitypes.RequestCheckTx) (*abcitypes.ResponseCheckTx, error) {
-	//TODO implement me
 	code := m.isValid(tx.Tx)
 	return &abcitypes.ResponseCheckTx{Code: code}, nil
 }
@@ -86,15 +83,12 @@ func (m *SealStoreApp) FinalizeBlock(ctx context.Context, block *abcitypes.Reque
 		msg, perr := tx.Parse(rawTx)
 		var err error
 		if perr != nil {
-			err = errors.New("unknown or malformed transaction")
+			err = perr
+		} else if msg != nil {
+			log.Printf("SignPaymentTx: payment from account (%s)", msg.Body.From)
+			err = m.processSignPayment(msg)
 		} else {
-			switch mt := msg.(type) {
-			case *tx.SignPaymentTx:
-				log.Printf("SignPaymentTx: payment from account (%s)", mt.Body.From)
-				err = m.processSignPayment(mt)
-			default:
-				err = errors.New("unknown or malformed transaction")
-			}
+			err = errors.New("unknown or empty transaction")
 		}
 		if err != nil {
 			log.Printf("Error: invalid transaction index %v: %v", i, err)

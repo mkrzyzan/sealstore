@@ -2,16 +2,15 @@ package app
 
 import (
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
-	"strings"
 
 	"github.com/dgraph-io/badger/v3"
+	"google.golang.org/protobuf/proto"
 
 	"sealstore/internal/tx"
+	"sealstore/proto/sealstore"
 )
 
 // hash returns the sha256 digest of b — the generic chain primitive.
@@ -22,45 +21,23 @@ func hash(b []byte) []byte {
 
 // ---- on-chain account state ----
 //
-// Account state is stored as a small text blob ("<balance>|<seq>|<hex P>") so
-// both the ABCI app and the standalone CLI (which keeps its own decoder, to stay
-// independent of the app package and its Badger dependency) can decode it with
-// plain string splitting.
+// Account state is stored as a protobuf-encoded AccountState blob, so both the
+// ABCI app and the standalone CLI (which shares the proto package) decode it
+// with the same generated code.
 
 // AccountState is the mutable on-chain state of one account.
-type AccountState struct {
-	Balance uint64
-	Seq     uint64 // monotonically increasing; anti-replay and ordering
-	P       [32]byte
+type AccountState = sealstore.AccountState
+
+func marshalAccount(a *AccountState) ([]byte, error) {
+	return proto.Marshal(a)
 }
 
-func (a *AccountState) fromString(s string) error {
-	parts := strings.Split(s, "|")
-	if len(parts) != 3 {
-		return fmt.Errorf("account: malformed state %q", s)
+func unmarshalAccount(b []byte) (*AccountState, error) {
+	var a AccountState
+	if err := proto.Unmarshal(b, &a); err != nil {
+		return nil, err
 	}
-	var err error
-	a.Balance, err = strconv.ParseUint(parts[0], 10, 64)
-	if err != nil {
-		return fmt.Errorf("account: bad balance %q", parts[0])
-	}
-	a.Seq, err = strconv.ParseUint(parts[1], 10, 64)
-	if err != nil {
-		return fmt.Errorf("account: bad seq %q", parts[1])
-	}
-	if len(parts[2]) != 64 {
-		return fmt.Errorf("account: bad P %q", parts[2])
-	}
-	p, err := hex.DecodeString(parts[2])
-	if err != nil || len(p) != 32 {
-		return fmt.Errorf("account: bad P %q", parts[2])
-	}
-	copy(a.P[:], p)
-	return nil
-}
-
-func (a *AccountState) toString() string {
-	return fmt.Sprintf("%d|%d|%s", a.Balance, a.Seq, hex.EncodeToString(a.P[:]))
+	return &a, nil
 }
 
 // ---- key namespaces ----
@@ -98,11 +75,7 @@ func loadAccount(txn *badger.Txn, acct []byte) (*AccountState, error) {
 	if !ok {
 		return nil, nil
 	}
-	var a AccountState
-	if err := a.fromString(string(raw)); err != nil {
-		return nil, err
-	}
-	return &a, nil
+	return unmarshalAccount(raw)
 }
 
 // ---- handlers (called from FinalizeBlock on the shared block txn) ----
@@ -121,11 +94,15 @@ func credit(txn *badger.Txn, addr []byte, amount uint64) error {
 		if err != nil {
 			return err
 		}
-		a = &AccountState{Balance: amount, Seq: 0, P: p}
+		a = &AccountState{Balance: amount, Seq: 0, P: p[:]}
 	} else {
 		a.Balance += amount
 	}
-	return txn.Set(accountKey(addr), []byte(a.toString()))
+	val, err := marshalAccount(a)
+	if err != nil {
+		return err
+	}
+	return txn.Set(accountKey(addr), val)
 }
 
 // genesisAccounts is the app_state schema of the cometbft genesis file:
@@ -196,7 +173,9 @@ func (m *SealStoreApp) processSignPayment(s *tx.SignPaymentTx) error {
 	// Authorisation: the WOTS signature must verify under the stored root. It
 	// signs the body and the NextRoot together, so a substituted NextRoot (that
 	// could otherwise lock the account) also fails.
-	if !tx.DefaultParams().WOTSVerify(state.P, tx.SignDigest(s.Body, s.NextRoot), s.Sig) {
+	var root [32]byte
+	copy(root[:], state.P)
+	if !tx.DefaultParams().WOTSVerify(root, tx.SignDigest(s.Body, s.NextRoot), s.Sig) {
 		return errors.New("sign: WOTS signature does not verify")
 	}
 
@@ -225,5 +204,9 @@ func (m *SealStoreApp) processSignPayment(s *tx.SignPaymentTx) error {
 	// one-time key is now burned.
 	state.P = s.NextRoot
 	state.Seq += 1
-	return m.onGoingBlock.Set(accountKey(acct), []byte(state.toString()))
+	val, err := marshalAccount(state)
+	if err != nil {
+		return err
+	}
+	return m.onGoingBlock.Set(accountKey(acct), val)
 }

@@ -15,58 +15,16 @@ func TestParseEmpty(t *testing.T) {
 	}
 }
 
-func TestParseUnknownTag(t *testing.T) {
-	if _, err := Parse([]byte{0x09, 0x01, 'k'}); err == nil {
-		t.Error("Parse with unknown tag succeeded, want error")
-	}
-}
-
-func TestParseTruncatedVarint(t *testing.T) {
-	// Acct length prefix sets the continuation bit but is never completed.
-	if _, err := Parse([]byte{byte(TxSignPayment), 0x80}); err == nil {
-		t.Error("Parse with truncated length prefix succeeded, want error")
-	}
-}
-
-func TestParseLengthExceedsData(t *testing.T) {
-	// Declared acct length 5, but only 3 bytes follow the prefix.
-	if _, err := Parse([]byte{byte(TxSignPayment), 0x05, 'k', 'e', 'y'}); err == nil {
-		t.Error("Parse with over-long length prefix succeeded, want error")
-	}
-}
-
-func TestParseOverflowVarint(t *testing.T) {
-	// A 10-byte uvarint whose last byte is 0x02 overflows 64 bits; binary.Uvarint
-	// reports it with a negative byte count, which readBytes must reject.
-	prefix := bytes.Repeat([]byte{0xff}, 9)
-	prefix = append(prefix, 0x02)
-	raw := append([]byte{byte(TxSignPayment)}, prefix...)
-	if _, err := Parse(raw); err == nil {
-		t.Error("Parse with overflowing length prefix succeeded, want error")
-	}
-}
-
-func TestParseRemovedTagsRejected(t *testing.T) {
-	// The seal (commit/reveal), standalone-transfer, and old pay_commit/pay_reveal
-	// tags are reserved: bytes carrying them must fail Parse as unknown tags.
-	for _, tag := range []TxType{TxCommit, TxReveal, TxTransfer} {
-		if _, err := Parse([]byte{byte(tag), 0x01, 'k'}); err == nil {
-			t.Errorf("Parse with removed tag %d succeeded, want error", tag)
+func TestParseMalformed(t *testing.T) {
+	for _, raw := range [][]byte{
+		[]byte("nonsense"),             // not a valid protobuf transaction
+		[]byte{0x0a, 0x02, 0x00, 0x00}, // truncated embedded SignPaymentTx
+	} {
+		if _, err := Parse(raw); err == nil {
+			t.Errorf("Parse(%x) succeeded, want error", raw)
 		}
 	}
 }
-
-func TestParseSignPaymentShortNextRoot(t *testing.T) {
-	// A valid body and sig length, but fewer than 32 trailing bytes for the root.
-	body := Payment{From: []byte(hexAddr(0xab)), Seq: 1}
-	raw := (&SignPaymentTx{Body: body, Sig: []byte{1, 2, 3}, NextRoot: [32]byte{}}).Marshal()
-	raw = raw[:len(raw)-1]
-	if _, err := Parse(raw); err == nil {
-		t.Error("Parse with truncated next root succeeded, want error")
-	}
-}
-
-// ---- signatureless payment scheme ----
 
 // hexAddr returns a syntactically valid address: 64 lowercase hex chars built
 // from a repeated byte pattern.
@@ -104,43 +62,42 @@ func TestParseAddress(t *testing.T) {
 func TestRoundTripSignPayment(t *testing.T) {
 	params := DefaultParams()
 	seed := []byte("some-seed")
-	body := Payment{From: []byte(hexAddr(0xaa)), Seq: 1, Transfers: []Transfer{{To: []byte(hexAddr(0xbb)), Amount: 10}}, Fee: 5}
+	body := &Payment{From: []byte(hexAddr(0xaa)), Seq: 1, Transfers: []*Transfer{{To: []byte(hexAddr(0xbb)), Amount: 10}}, Fee: 5}
 	next := params.WOTSRoot(seed, 1)
 	in := &SignPaymentTx{
 		Body:     body,
-		Sig:      params.WOTSSign(seed, 0, SignDigest(body, next)),
-		NextRoot: next,
+		Sig:      params.WOTSSign(seed, 0, SignDigest(body, next[:])),
+		NextRoot: next[:],
 	}
 
-	out, err := Parse(in.Marshal())
+	raw, err := EncodeTx(in)
+	if err != nil {
+		t.Fatalf("EncodeTx: %v", err)
+	}
+	out, err := Parse(raw)
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	got, ok := out.(*SignPaymentTx)
-	if !ok {
-		t.Fatalf("Parse returned %T, want *SignPaymentTx", out)
+	if !bytes.Equal(out.Body.From, in.Body.From) || out.Body.Seq != in.Body.Seq || out.Body.Fee != in.Body.Fee {
+		t.Errorf("Body = %+v, want %+v", out.Body, in.Body)
 	}
-	if !bytes.Equal(got.Body.From, in.Body.From) || got.Body.Seq != in.Body.Seq || got.Body.Fee != in.Body.Fee {
-		t.Errorf("Body = %+v, want %+v", got.Body, in.Body)
+	if len(out.Body.Transfers) != len(in.Body.Transfers) {
+		t.Fatalf("transfer count = %d, want %d", len(out.Body.Transfers), len(in.Body.Transfers))
 	}
-	if len(got.Body.Transfers) != len(in.Body.Transfers) {
-		t.Fatalf("transfer count = %d, want %d", len(got.Body.Transfers), len(in.Body.Transfers))
+	if !bytes.Equal(out.Sig, in.Sig) {
+		t.Errorf("Sig = %x, want %x", out.Sig, in.Sig)
 	}
-	if !bytes.Equal(got.Sig, in.Sig) {
-		t.Errorf("Sig = %x, want %x", got.Sig, in.Sig)
-	}
-	if !bytes.Equal(got.NextRoot[:], in.NextRoot[:]) {
-		t.Errorf("NextRoot = %x, want %x", got.NextRoot, in.NextRoot)
+	if !bytes.Equal(out.NextRoot, in.NextRoot) {
+		t.Errorf("NextRoot = %x, want %x", out.NextRoot, in.NextRoot)
 	}
 }
 
 func TestPayHashDeterministic(t *testing.T) {
-	p := Payment{From: []byte(hexAddr(0xab)), Seq: 1, Transfers: []Transfer{{To: []byte(hexAddr(0xcd)), Amount: 7}}, Fee: 2}
+	p := &Payment{From: []byte(hexAddr(0xab)), Seq: 1, Transfers: []*Transfer{{To: []byte(hexAddr(0xcd)), Amount: 7}}, Fee: 2}
 	if PayHash(p) != PayHash(p) {
 		t.Error("PayHash not deterministic")
 	}
-	p2 := p
-	p2.Fee = 99
+	p2 := &Payment{From: p.From, Seq: p.Seq, Transfers: p.Transfers, Fee: 99}
 	if PayHash(p) == PayHash(p2) {
 		t.Error("PayHash unchanged despite body change")
 	}

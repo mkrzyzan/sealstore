@@ -1,0 +1,48 @@
+syntax = "proto3";
+
+package sealstore;
+
+option go_package = "sealstore/proto/sealstore";
+
+// Transfer is one credit leg of a payment body: pay `amount` to the payee
+// account at address `to` (64 lowercase hex chars).
+message Transfer {
+  bytes to = 1;
+  uint64 amount = 2;
+}
+
+// Payment is the signed payment body: who paid (their address), the sequence
+// number, the credit legs, and the fee. Its canonical encoding is what the
+// WOTS signature binds.
+message Payment {
+  bytes from = 1;
+  uint64 seq = 2;
+  repeated Transfer transfers = 3;
+  uint64 fee = 4;
+}
+
+// SignPaymentTx authorises a payment with a WOTS signature over the payment
+// body. The account's stored auth hash is the WOTS root whose secret the
+// signer knows; `sig` verifies under that root, and `next_root` is the WOTS
+// root to rotate the account to so the spent key cannot be reused.
+message SignPaymentTx {
+  Payment body = 1;
+  bytes sig = 2;
+  bytes next_root = 3;
+}
+
+// AccountState is the mutable on-chain state of one account, stored as the
+// protobuf DB payload under the account key.
+message AccountState {
+  uint64 balance = 1;
+  uint64 seq = 2; // monotonically increasing; anti-replay and ordering
+  bytes p = 3;    // the current WOTS auth root (32 raw bytes)
+}
+
+// Tx is the wire envelope for every transaction. Its oneof is the only way
+// payload bytes are interpreted, replacing the former hand-rolled type tag.
+message Tx {
+  oneof payload {
+    SignPaymentTx sign_payment = 1;
+  }
+}

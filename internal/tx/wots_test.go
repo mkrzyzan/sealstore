@@ -32,7 +32,7 @@ func TestParamsDefaults(t *testing.T) {
 func TestWOTSSignVerify(t *testing.T) {
 	p := DefaultParams()
 	seed := []byte("my-seed")
-	digest := PayHash(Payment{From: []byte(hexAddr(0x01)), Seq: 1, Transfers: []Transfer{{To: []byte(hexAddr(0x02)), Amount: 3}}, Fee: 1})
+	digest := PayHash(&Payment{From: []byte(hexAddr(0x01)), Seq: 1, Transfers: []*Transfer{{To: []byte(hexAddr(0x02)), Amount: 3}}, Fee: 1})
 	root := p.WOTSRoot(seed, 0)
 	sig := p.WOTSSign(seed, 0, digest)
 

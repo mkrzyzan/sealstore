@@ -37,8 +37,10 @@ import (
 	cmtclient "github.com/cometbft/cometbft/rpc/client"
 	rpchttp "github.com/cometbft/cometbft/rpc/client/http"
 	"github.com/cometbft/cometbft/types"
+	"google.golang.org/protobuf/proto"
 
 	"sealstore/internal/tx"
+	"sealstore/proto/sealstore"
 )
 
 func main() {
@@ -154,12 +156,8 @@ func optArg(fields []string, i int) string {
 
 // ---- WOTS payment scheme ----
 
-// accountInfo is the decoded on-chain account state ("balance|seq|P-hex").
-type accountInfo struct {
-	Balance uint64
-	Seq     uint64
-	P       string
-}
+// accountInfo is the decoded on-chain account state.
+type accountInfo = sealstore.AccountState
 
 // queryRaw fetches a raw stored value, reporting whether it exists.
 func (c *Cli) queryRaw(key string) ([]byte, bool, error) {
@@ -185,18 +183,10 @@ func (c *Cli) getAccount(addr string) (*accountInfo, error) {
 	if !ok {
 		return nil, fmt.Errorf("account %q does not exist", addr)
 	}
-	parts := strings.Split(string(val), "|")
-	if len(parts) != 3 {
-		return nil, fmt.Errorf("malformed account state %q", string(val))
-	}
 	var a accountInfo
-	if a.Balance, err = strconv.ParseUint(parts[0], 10, 64); err != nil {
-		return nil, fmt.Errorf("bad balance: %w", err)
+	if err := proto.Unmarshal(val, &a); err != nil {
+		return nil, fmt.Errorf("malformed account state: %w", err)
 	}
-	if a.Seq, err = strconv.ParseUint(parts[1], 10, 64); err != nil {
-		return nil, fmt.Errorf("bad seq: %w", err)
-	}
-	a.P = parts[2]
 	return &a, nil
 }
 
@@ -335,10 +325,10 @@ func (c *Cli) Transfer(fromAddr, toAddr, amountStr, feeStr string) error {
 	if err != nil {
 		return err
 	}
-	body := tx.Payment{
+	body := &tx.Payment{
 		From:      []byte(w.address()),
 		Seq:       a.Seq + 1,
-		Transfers: []tx.Transfer{{To: []byte(toAddr), Amount: amount}},
+		Transfers: []*tx.Transfer{{To: []byte(toAddr), Amount: amount}},
 		Fee:       fee,
 	}
 	params := tx.DefaultParams()
@@ -346,10 +336,14 @@ func (c *Cli) Transfer(fromAddr, toAddr, amountStr, feeStr string) error {
 	nextRoot := params.WOTSRoot([]byte(w.Seed), index+1)
 	msg := &tx.SignPaymentTx{
 		Body:     body,
-		Sig:      params.WOTSSign([]byte(w.Seed), index, tx.SignDigest(body, nextRoot)),
-		NextRoot: nextRoot,
+		Sig:      params.WOTSSign([]byte(w.Seed), index, tx.SignDigest(body, nextRoot[:])),
+		NextRoot: nextRoot[:],
 	}
-	if err := c.broadcast(types.Tx(msg.Marshal())); err != nil {
+	raw, err := tx.EncodeTx(msg)
+	if err != nil {
+		return fmt.Errorf("transfer: marshal: %w", err)
+	}
+	if err := c.broadcast(types.Tx(raw)); err != nil {
 		return fmt.Errorf("transfer: %w", err)
 	}
 	fmt.Printf("payment sent: %d to %s (seq=%d, fee=%d)\n", amount, toAddr, body.Seq, fee)
@@ -362,7 +356,7 @@ func (c *Cli) Account(addr string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("account %s: balance=%d seq=%d P=%s\n", addr, a.Balance, a.Seq, a.P)
+	fmt.Printf("account %s: balance=%d seq=%d P=%s\n", addr, a.Balance, a.Seq, hex.EncodeToString(a.P))
 	return nil
 }
 
