@@ -31,18 +31,45 @@ account; the signed digest closes that hole.
 
 Each key index signs exactly one transaction:
 
-- The signature reveals only partial chain values (`Hash^(ChainLen-v)(sk)`).
+- The signature reveals only partial chain values (`c_{ChainLen-v}(sk)` under
+  the WOTS+ keyed, masked chain).
 - On success the account rotates `P := next_root` (the key at `seq+1`) and
   increments `seq`; the spent key index can never authorise again because the
   stored root has moved on.
 
 ## Forging by raising chunk values is blocked
 
-Classic WOTS forgery raises message chunk values so fewer hashes are needed to
-reach the public value. The base-16 **checksum** over the message chunks makes
-this impossible: raising message values lowers the checksum, so at least one
-chain would have to be advanced — which an attacker cannot do without the
-secret. The checksum is included in `DefaultParams`.
+Raising message chunk values so fewer hashes are needed to reach the public
+value is the classic WOTS forgery. The base-16 **checksum** over the message
+chunks makes this impossible: raising message values lowers the checksum, so at
+least one chain would have to be advanced — which an attacker cannot do without
+the secret. The checksum is included in `DefaultParams`.
+
+## WOTS+ (keyed, masked chains)
+
+This chain uses **WOTS+** (the inner one-time signature of NIST FIPS 205 /
+SPHINCS+), not classic WOTS: each chain step is `F(K, r_i, x) =
+sha256(K || (x XOR r_i))[:n]` with a public constant key `K`, per-position public
+masks `r_i`, and an internal chain length `n = 16`. Randomising each step with a
+mask makes it harder to amortise one-way-function preimages across many chain
+positions and keys, closing the multi-target attacks that apply to a plain
+iterated hash.
+
+For the specification and the security argument behind the keyed, masked WOTS+
+construction, see:
+
+- **NIST FIPS 205 (2024)**, *Stateless Hash-Based Digital Signature Standard*
+  (SLH-DSA, based on SPHINCS+, of which WOTS+ is the inner OTS):
+  https://doi.org/10.6028/NIST.FIPS.205
+- **A. Hülsing**, *WOTS+ – Shorter Signatures for Hash-Based Signature
+  Schemes* (proof of strong unforgeability under chosen-message attacks in the
+  standard model): https://eprint.iacr.org/2017/965
+
+The internal chain length is **half** the message digest length: the digest
+(`DigestLen = 32`) needs collision resistance (birthday bound `2^128`), while
+the chain only needs one-wayness. Because WOTS+ steps are keyed and masked, an
+`n = 16` chain does not weaken the scheme the way a 16-byte chain would in
+classic WOTS. Parameters: `w=8`, `n=16`, `DigestLen=32`.
 
 ## Open issue 1 — Root does not pin the account's current state
 

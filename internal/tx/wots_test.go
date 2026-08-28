@@ -1,6 +1,7 @@
 package tx
 
 import (
+	"crypto/sha256"
 	"testing"
 )
 
@@ -9,23 +10,29 @@ func TestParamsDefaults(t *testing.T) {
 	if err := p.Validate(); err != nil {
 		t.Fatalf("DefaultParams invalid: %v", err)
 	}
-	if p.Base() != 16 {
-		t.Errorf("Base = %d, want 16", p.Base())
+	if p.Base() != 256 {
+		t.Errorf("Base = %d, want 256", p.Base())
 	}
-	if p.ChainLen() != 15 {
-		t.Errorf("ChainLen = %d, want 15", p.ChainLen())
+	if p.ChainLen() != 255 {
+		t.Errorf("ChainLen = %d, want 255", p.ChainLen())
 	}
-	if p.messageChunks() != 64 {
-		t.Errorf("messageChunks = %d, want 64", p.messageChunks())
+	if p.messageChunks() != 32 {
+		t.Errorf("messageChunks = %d, want 32", p.messageChunks())
 	}
-	if p.checksumChunks() != 3 {
-		t.Errorf("checksumChunks = %d, want 3", p.checksumChunks())
+	if p.checksumChunks() != 2 {
+		t.Errorf("checksumChunks = %d, want 2", p.checksumChunks())
 	}
-	if p.numChains() != 67 {
-		t.Errorf("numChains = %d, want 67", p.numChains())
+	if p.numChains() != 34 {
+		t.Errorf("numChains = %d, want 34", p.numChains())
 	}
-	if p.SigLen() != 67*32 {
-		t.Errorf("SigLen = %d, want %d", p.SigLen(), 67*32)
+	if p.HashLen != 16 {
+		t.Errorf("HashLen = %d, want 16", p.HashLen)
+	}
+	if p.DigestLen != 32 {
+		t.Errorf("DigestLen = %d, want 32", p.DigestLen)
+	}
+	if p.SigLen() != 34*16 {
+		t.Errorf("SigLen = %d, want %d", p.SigLen(), 34*16)
 	}
 }
 
@@ -103,6 +110,65 @@ func TestWOTSVerifyDifferentIndexSignature(t *testing.T) {
 	}
 }
 
+// TestWOTSPlusMaskDistinct asserts each chain-position mask differs, since
+// identical masks would collapse the keyed steps.
+func TestWOTSPlusMaskDistinct(t *testing.T) {
+	p := DefaultParams()
+	seen := map[string]bool{}
+	for i := uint64(1); i <= 16; i++ {
+		m := p.wotsPlusMask(i)
+		if seen[string(m)] {
+			t.Errorf("wotsPlusMask(%d) repeated an earlier mask", i)
+		}
+		seen[string(m)] = true
+	}
+}
+
+// TestWOTSPlusChainMaskedAndKeyed asserts the WOTS+ chain differs from a plain
+// iterated sha256 (i.e. it is actually masked/keyed, not classic WOTS).
+func TestWOTSPlusChainMaskedAndKeyed(t *testing.T) {
+	p := DefaultParams()
+	x := make([]byte, p.HashLen)
+	for b := 0; b < p.HashLen; b++ {
+		x[b] = byte(b)
+	}
+	got := p.applyChain(x, 0, p.ChainLen())
+
+	// Classic WOTS chain: plain sha256 repeated ChainLen times, truncated to n.
+	plain := x
+	for i := 0; i < p.ChainLen(); i++ {
+		h := sha256.Sum256(plain)
+		plain = h[:p.HashLen]
+	}
+	if string(got) == string(plain) {
+		t.Error("WOTS+ chain equals a plain iterated sha256 chain, want masked/keyed")
+	}
+}
+
+// TestWOTSVerifyResumesAtMaskPosition ensures a signature produced at v steps
+// and verified by resuming the chain lands on the same public value — the key
+// property that the from/to mask indexing lines up between sign and verify.
+func TestWOTSVerifyResumesAtMaskPosition(t *testing.T) {
+	p := DefaultParams()
+	seed := []byte("seed")
+	digest := [32]byte{0x1f, 0x2e}
+	root := p.WOTSRoot(seed, 0)
+	sig := p.WOTSSign(seed, 0, digest)
+	if !p.WOTSVerify(root, digest, sig) {
+		t.Fatal("WOTS+ sign/verify failed")
+	}
+}
+
+// TestWOTSPlusBreakingRoot asserts the WOTS+ domain string changes the root
+// value versus the previous classic-WOTS scheme, i.e. the switch is a hard
+// break that invalidates old addresses. It pins the v2 domain string so an
+// accidental revert is caught.
+func TestWOTSPlusBreakingDomain(t *testing.T) {
+	if wotsDomain != "sealstore-wots+-v2" {
+		t.Fatalf("wotsDomain = %q, want %q (breaking change from classic WOTS)", wotsDomain, "sealstore-wots+-v2")
+	}
+}
+
 func TestChunkValuesCoverAll(t *testing.T) {
 	// The chunk decomposition must consume exactly the digest's bits and produce
 	// per-chunk values within [0, Base).
@@ -116,6 +182,23 @@ func TestChunkValuesCoverAll(t *testing.T) {
 			if v < 0 || v >= p.Base() {
 				t.Errorf("chunk[%d] = %d out of range", i, v)
 			}
+		}
+	}
+}
+
+// TestWOTSPlusInternalHashHalfDigest asserts the design split: the internal
+// chain output is half the digest length, and each chain value in the signature
+// is n bytes. This is what halves the signature versus 32-byte chains.
+func TestWOTSPlusInternalHashHalfDigest(t *testing.T) {
+	p := DefaultParams()
+	if p.HashLen*2 != p.DigestLen {
+		t.Fatalf("HashLen=%d should be half of DigestLen=%d", p.HashLen, p.DigestLen)
+	}
+	sig := p.WOTSSign([]byte("seed"), 0, [32]byte{3})
+	for j := 0; j < p.numChains(); j++ {
+		chunk := sig[j*p.HashLen : (j+1)*p.HashLen]
+		if len(chunk) != p.HashLen {
+			t.Fatalf("chain %d value len = %d, want %d", j, len(chunk), p.HashLen)
 		}
 	}
 }

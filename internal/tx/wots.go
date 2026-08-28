@@ -6,7 +6,7 @@ import (
 	"errors"
 )
 
-// Winternitz One-Time Signature (WOTS) scheme used to authorise a payment.
+// Winternitz One-Time Signature (WOTS+) scheme used to authorise a payment.
 //
 // Unlike commit-reveal (which proved knowledge of a single hash preimage), a
 // WOTS key lets the wallet sign an arbitrary payment body once: the signature
@@ -19,19 +19,31 @@ import (
 // `WOTSRoot(params, seed, i)` and the i-th signature is
 // `WOTSSign(params, seed, i, digest)`.
 //
+// Two lengths are independent, as they must be for security:
+//
+//   - DigestLen: the signed message digest (always 32 bytes, sha256). It needs
+//     collision resistance, so it stays 256-bit even though the chains shrink.
+//   - HashLen: the WOTS+ internal chain output length `n` (default 16 bytes).
+//     The chain only needs one-wayness, so `n` can be half the digest. Because
+//     each step is keyed and masked, the smaller `n` does not weaken the scheme
+//     the way it would in classic WOTS.
+//
 // Parameters are tunable so the signature size and chunking can be
-// experimented with later; the defaults hash 32-byte digests in 4-bit chunks.
+// experimented with later; the defaults sign 32-byte digests over 16-byte
+// chains in 8-bit chunks.
 
 // Params are the WOTS parameters. Zero value is unusable; use DefaultParams.
 type Params struct {
-	HashLen   int  // bytes per chain / of the digest (32)
-	ChunkBits uint // bits per message chunk (4)
+	DigestLen int  // message digest length in bytes (32, sha256)
+	HashLen   int  // WOTS+ internal chain output length, n (16)
+	ChunkBits uint // bits per message chunk (8)
 }
 
 // DefaultParams returns the standard parameters: a sha256 digest split into
-// 4-bit chunks, giving 64 message chunks plus a 3-chunk checksum.
+// 8-bit chunks over 16-byte WOTS+ chains, giving 32 message chunks plus a
+// 2-chunk checksum.
 func DefaultParams() Params {
-	return Params{HashLen: 32, ChunkBits: 4}
+	return Params{DigestLen: 32, HashLen: 16, ChunkBits: 8}
 }
 
 // Base is the number of distinct chunk values (2^ChunkBits).
@@ -42,7 +54,7 @@ func (p Params) Base() int { return 1 << p.ChunkBits }
 func (p Params) ChainLen() int { return p.Base() - 1 }
 
 // messageChunks is the number of chunks the digest splits into.
-func (p Params) messageChunks() int { return p.HashLen * 8 / int(p.ChunkBits) }
+func (p Params) messageChunks() int { return p.DigestLen * 8 / int(p.ChunkBits) }
 
 // checksumChunks is how many Base-ary digits encode the checksum
 // ceil(log_Base(messageChunks * ChainLen)).
@@ -67,8 +79,11 @@ func (p Params) SigLen() int { return p.numChains() * p.HashLen }
 
 // Validate checks the parameters are sane and returns an error otherwise.
 func (p Params) Validate() error {
-	if p.HashLen <= 0 || p.HashLen*8%int(p.ChunkBits) != 0 {
-		return errors.New("tx: wots digest length must be a whole number of chunks")
+	if p.DigestLen <= 0 || p.DigestLen*8%int(p.ChunkBits) != 0 {
+		return errors.New("tx: WOTS digest length must be a whole number of chunks")
+	}
+	if p.HashLen <= 0 {
+		return errors.New("tx: WOTS internal hash length must be positive")
 	}
 	if p.ChunkBits < 2 || p.ChunkBits > 8 {
 		return errors.New("tx: WOTS chunk size must be 2..8 bits")
@@ -79,13 +94,23 @@ func (p Params) Validate() error {
 	return nil
 }
 
-// wotsDomain separates WOTS secret derivation from any other hash usage.
-const wotsDomain = "sealstore-wots-v1"
+// wotsDomain separates WOTS+ secret derivation from any other hash usage. It
+// carries a "v2" marker: v1 was classic WOTS, and v2 first switched to WOTS+
+// with 32-byte chains; the internal chain length is now 16 bytes, so v2 also
+// invalidates those earlier WOTS+ roots. Upgrading is always a hard break.
+const wotsDomain = "sealstore-wots+-v2"
 
-// skAt derives the j-th chain secret for the key at index k:
+// wotsPlusMaskDomain separates the public per-position bitmask derivation.
+const wotsPlusMaskDomain = "sealstore-wots+-mask-v1"
+
+// wotsPlusKeyDomain separates the per-chain keyed-F key derivation.
+const wotsPlusKeyDomain = "sealstore-wots+-key-v1"
+
+// skAt derives the j-th chain secret for the key at index k, truncated to the
+// internal chain length n:
 //
-//	sk = sha256("sealstore-wots-v1" || uvarint(k) || uvarint(j))
-func (p Params) skAt(seed []byte, k, j uint64) [32]byte {
+//	sk = sha256("sealstore-wots+-v2" || uvarint(k) || uvarint(j))[:n]
+func (p Params) skAt(seed []byte, k, j uint64) []byte {
 	buf := make([]byte, 0, len(wotsDomain)+2*binary.MaxVarintLen64+len(seed))
 	buf = append(buf, wotsDomain...)
 	buf = append(buf, seed...)
@@ -95,15 +120,60 @@ func (p Params) skAt(seed []byte, k, j uint64) [32]byte {
 	var jb [binary.MaxVarintLen64]byte
 	jn := binary.PutUvarint(jb[:], j)
 	buf = append(buf, jb[:jn]...)
-	return sha256.Sum256(buf)
+	h := sha256.Sum256(buf)
+	return h[:p.HashLen]
 }
 
-// hashChain applies sha256 n times to x.
-func hashChain(x []byte, n int) [32]byte {
-	var h [32]byte
-	copy(h[:], x)
-	for i := 0; i < n; i++ {
-		h = sha256.Sum256(h[:])
+// wotsPlusMask returns the public random bitmask for chain position i (1-based),
+// truncated to n bytes and identical for every key. Masks randomise the input
+// before each keyed step, which is what distinguishes WOTS+ from classic WOTS.
+func (p Params) wotsPlusMask(i uint64) []byte {
+	buf := make([]byte, 0, len(wotsPlusMaskDomain)+binary.MaxVarintLen64)
+	buf = append(buf, wotsPlusMaskDomain...)
+	var ib [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(ib[:], i)
+	buf = append(buf, ib[:n]...)
+	h := sha256.Sum256(buf)
+	return h[:p.HashLen]
+}
+
+// wotsPlusKey returns the public constant that keys the WOTS+ one-way function
+// F, truncated to n bytes. Unlike the chain secrets, this must be known to the
+// verifier (which only holds the root, not the seed), so it is a fixed value
+// shared by every chain — exactly as SPHINCS+ keys F with a public seed.
+// Security rests on the per-position random masks plus the one-wayness of
+// sha256, not on this key being secret.
+func (p Params) wotsPlusKey() []byte {
+	h := sha256.Sum256([]byte(wotsPlusKeyDomain))
+	return h[:p.HashLen]
+}
+
+// wotsPlusStep is the keyed one-way function F for one chain step. It hashes
+// the masked (XOR-ed) previous value with the key, truncated to n bytes:
+//
+//	F(key, r, x) = sha256( key || (x XOR r) )[:n]
+func (p Params) wotsPlusStep(key, r, x []byte) []byte {
+	masked := make([]byte, p.HashLen)
+	for b := 0; b < p.HashLen; b++ {
+		masked[b] = x[b] ^ r[b]
+	}
+	buf := make([]byte, 0, 2*p.HashLen)
+	buf = append(buf, key...)
+	buf = append(buf, masked...)
+	h := sha256.Sum256(buf)
+	return h[:p.HashLen]
+}
+
+// applyChain computes c_{to}(x) for a WOTS+ chain, applying steps from+1..to
+// (1-based positions, so masks r_{from+1}..r_to are used). from/to let a
+// verifier resume a partial chain at exactly the right mask positions, which
+// classic WOTS's "hash n more times" could not express. Every value is n bytes.
+func (p Params) applyChain(x []byte, from, to int) []byte {
+	key := p.wotsPlusKey()
+	h := x
+	for i := from + 1; i <= to; i++ {
+		r := p.wotsPlusMask(uint64(i))
+		h = p.wotsPlusStep(key, r, h)
 	}
 	return h
 }
@@ -153,8 +223,8 @@ func (p Params) WOTSRoot(seed []byte, k uint64) [32]byte {
 	pk := make([]byte, 0, p.numChains()*p.HashLen)
 	for j := uint64(0); j < uint64(p.numChains()); j++ {
 		sk := p.skAt(seed, k, j)
-		h := hashChain(sk[:], p.ChainLen())
-		pk = append(pk, h[:]...)
+		h := p.applyChain(sk, 0, p.ChainLen())
+		pk = append(pk, h...)
 	}
 	return sha256.Sum256(pk)
 }
@@ -168,8 +238,8 @@ func (p Params) WOTSSign(seed []byte, k uint64, digest [32]byte) []byte {
 	sig := make([]byte, 0, p.SigLen())
 	for j, v := range vals {
 		sk := p.skAt(seed, k, uint64(j))
-		h := hashChain(sk[:], p.ChainLen()-v)
-		sig = append(sig, h[:]...)
+		h := p.applyChain(sk, 0, p.ChainLen()-v)
+		sig = append(sig, h...)
 	}
 	return sig
 }
@@ -185,8 +255,8 @@ func (p Params) WOTSVerify(root [32]byte, digest [32]byte, sig []byte) bool {
 	pk := make([]byte, 0, p.numChains()*p.HashLen)
 	for j, v := range vals {
 		chunk := sig[j*p.HashLen : (j+1)*p.HashLen]
-		h := hashChain(chunk, v)
-		pk = append(pk, h[:]...)
+		h := p.applyChain(chunk, p.ChainLen()-v, p.ChainLen())
+		pk = append(pk, h...)
 	}
 	got := sha256.Sum256(pk)
 	return got == root

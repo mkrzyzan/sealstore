@@ -23,23 +23,38 @@ a different payment, because the signature covers it).
 
 ## WOTS Parameters
 
-The scheme is parameterised so signature size and chunking can be tweaked:
+The scheme uses the **WOTS+** variant (the inner one-time signature of NIST
+FIPS 205 / SPHINCS+): a keyed, masked hash chain rather than classic WOTS's
+plain iterated hash. It is parameterised so signature size and chunking can be
+tweaked:
 
-| Parameter   | Default | Meaning                                      |
-|-------------|---------|----------------------------------------------|
-| `HashLen`   | 32 B    | sha256 digest length / per-chain secret size |
-| `ChunkBits` | 4       | bits per message chunk (`w` in the literature) |
+| Parameter    | Default | Meaning                                      |
+|--------------|---------|----------------------------------------------|
+| `DigestLen`  | 32 B    | signed message digest length (sha256) — needs collision resistance |
+| `HashLen`    | 16 B    | WOTS+ internal chain output length `n` — needs only one-wayness |
+| `ChunkBits`  | 8       | bits per message chunk (`w` in the literature) |
+
+The digest and the internal chain length are **independent**. The digest stays
+32 bytes because a signature must resist collision attacks (birthday bound
+`2^(DigestLen/2)`); the internal chain can be half that because WOTS+ only
+needs a one-way function, and the per-step masks already harden it against
+multi-target attacks. Halving `HashLen` halves the signature size without
+weakening collision security.
 
 Derived values (defaults in parentheses):
 
 ```
-Base       = 1 << ChunkBits            (16)
-ChainLen   = Base - 1                  (15)   // hashes per chain, max chunk value
-n          = HashLen*8 / ChunkBits     (64)   // message chunks
-L2         = ceil(log_Base(n*ChainLen)) (3)   // checksum chunks
-numChains  = n + L2                    (67)
-SigLen     = numChains * HashLen       (2144 B)
+Base       = 1 << ChunkBits            (256)
+ChainLen   = Base - 1                  (255)   // hashes per chain, max chunk value
+m          = DigestLen*8 / ChunkBits   (32)    // message chunks
+L2         = ceil(log_Base(m*ChainLen)) (2)    // checksum chunks
+numChains  = m + L2                    (34)
+SigLen     = numChains * HashLen       (544 B)
 ```
+
+A larger `ChunkBits` yields a smaller signature (fewer, wider chunks) but longer
+chains — verification walks `~m * Base/2 ≈ 4k` hashes on average with `w=8`
+versus ~500 with `w=4`. `DefaultParams` picks the smaller-signature `w=8`.
 
 The `L2`-chunk **checksum** (base-`Base` encoding of `sum(ChainLen - value)`
 over the message chunks) is mandatory: without it an attacker could take a
@@ -51,11 +66,38 @@ is included by `DefaultParams`.
 | Secret | Description |
 |--------|-------------|
 | `S` | Master seed, kept secret forever (the only thing the wallet stores) |
-| `sk_{k,j}` | `j`-th chain secret for the `k`-th key: `Hash("sealstore-wots-v1" \|\| S \|\| uvarint(k) \|\| uvarint(j))` |
+| `sk_{k,j}` | `j`-th chain secret for the `k`-th key: `Hash("sealstore-wots+-v2" \|\| S \|\| uvarint(k) \|\| uvarint(j))[:HashLen]` |
 
 Every WOTS key pair is derived deterministically from `S` and the key index
 `k`, so the wallet needs no on-disk secret state beyond the seed and can re-derive
 the `k`-th key at any time.
+
+### WOTS+ chain
+
+Each chain is built with a **keyed, masked** one-way step (matching the WOTS+
+construction used inside SPHINCS+):
+
+```
+c_0(x) = x
+c_i(x) = F( K, r_i, c_{i-1}(x) )          i = 1..ChainLen
+       = sha256( K || ( c_{i-1}(x) XOR r_i ) )[:HashLen]
+```
+
+- `K` — public constant keying `F`: `sha256("sealstore-wots+-key-v1")[:HashLen]`.
+  Like SPHINCS+ (which keys `F` with a public seed), it is shared and not secret.
+- `r_i` — public per-position random mask:
+  `sha256("sealstore-wots+-mask-v1" \|\| uvarint(i))[:HashLen]`, identical for
+  every key.
+
+Every chain value — secrets, masks, keys and each step's output — is `HashLen`
+bytes (truncated from sha256), while the signed digest stays `DigestLen` bytes.
+
+Each chain starts from its secret `sk_j` and is revealed up to a position:
+signing reveals `c_{ChainLen-v}(sk_j)` for a chunk value `v`; verification
+resumes with the **same** mask positions (`r_{ChainLen-v+1}..r_{ChainLen}`),
+which is why the chain is indexed by absolute position rather than "hash `v`
+more times". Because `F` is keyed and each step is masked, WOTS+ resists the
+multi-target forgery attacks that weaken classic WOTS.
 
 ## Account State
 
@@ -130,8 +172,9 @@ next   = WOTSRoot(S, k+1)
 ```
 
 `WOTSSign` splits the digest into `n` `ChunkBits`-wide chunks plus `L2` checksum
-chunks; for each chunk value `v` it reveals `Hash^(ChainLen - v)(sk)` — a point
-partway up the chain that still reaches the public value.
+chunks; for each chunk value `v` it reveals `c_{ChainLen-v}(sk_j)` — a point
+partway up the WOTS+ chain that still reaches the public value under `F` and the
+corresponding masks.
 
 The signed digest includes `next_root`, so the rotation target is authenticated
 by the signature. This prevents an attacker from taking a valid signed payment
