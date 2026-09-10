@@ -12,8 +12,9 @@ Shor's algorithm breaks ECDSA: every signed payment exposes the public key, and
 every exposed key is a future forged spend. SealStore replaces ECDSA with WOTS+ —
 a hash-based signature scheme that is secure against quantum adversaries (a
 quantum computer merely halves hash strength via Grover, it doesn't break it).
-Each payment is a single transaction carrying a WOTS+ signature; the account
-rotates to a fresh WOTS+ root afterward, so nothing reusable is ever exposed.
+Each payment is a single transaction carrying a WOTS+ signature and a Merkle
+auth path; the account advances to a fresh leaf afterward (and to a fresh tree
+when the payment slots run low), so nothing reusable is ever exposed.
 
 ## ⚙️ How it works
 
@@ -22,24 +23,28 @@ A **WOTS+ key** is a set of **keyed, masked** hash chains. Each chain step is
 a public key `K` — matching the inner one-time signature of NIST FIPS 205
 (SPHINCS+), which is more robust than classic WOTS's plain iterated hash
 (see [References](#-references) below). The
-wallet derives the `k`-th key deterministically from its seed; its **root** (the
-hash of all the chains' public values) is what the chain stores as the account's
-auth hash `P`. To pay, the wallet signs the hash of the payment body **and** the
-next root with the key whose root equals the account's current `P`, and carries
-the **next** root to rotate to. The signature binds the rotation target too, so
-it cannot be swapped out.
+wallet derives the `k`-th key deterministically from its seed and packs
+`TreeSize` of them into a **Merkle tree**; the **tree root** is what the chain
+stores as the account's auth hash `P` (and, for the first tree, the address).
+To pay, the wallet signs the hash of the payment body **and** the next tree
+root with the key at the account's current leaf, and carries the Merkle
+**auth path** proving that leaf belongs to the stored tree. When the payment
+slots of a tree run low, the next payment rotates to a fresh tree; a dedicated
+`RotateTreeTx` rotates at any time as an emergency switch.
 
-- **WOTS+ parameters** are tunable (`DigestLen`, `HashLen`, `ChunkBits`); the
-  defaults sign a 32-byte digest over 16-byte internal chains in 8-bit chunks:
-  32 message chunks + 2 checksum chunks = 34 chains, a ~544-byte signature.
+- **WOTS+ parameters** are tunable (`DigestLen`, `HashLen`, `ChunkBits`,
+  `TreeSize`, `TreeThreshold`); the defaults sign a 32-byte digest over 16-byte
+  internal chains in 8-bit chunks: 32 message chunks + 2 checksum chunks = 34
+  chains, a ~544-byte signature, packed 256 per Merkle tree with an 80% payment
+  threshold (204 slots + 52 emergency-reserve leaves).
 - **Verification needs no public key.** The chain rebuilds each chain's public
-  value from the signature and confirms they hash to the stored root `P` — so
-  the signature both proves knowledge of the key and pins the exact payment
-  body (a miner cannot swap in a different payment).
+  value from the signature to recover the spent leaf's WOTS+ root, then walks
+  the auth path up to the stored tree root `P` — so the signature both proves
+  knowledge of the key and pins the exact payment body (a miner cannot swap in
+  a different payment).
 
-The leading byte is the type tag, byte strings are uvarint-length-prefixed, and
-hashes are raw 32-byte arrays. Full spec:
-[`docs/wots-signed-payments.md`](docs/wots-signed-payments.md).
+Transactions are protobuf-encoded (`proto/sealstore/sealstore.proto`). Full
+spec: [`docs/wots-signed-payments.md`](docs/wots-signed-payments.md).
 
 ### 🆚 vs ECDSA-signature payments
 
@@ -48,7 +53,7 @@ hashes are raw 32-byte arrays. Full spec:
 | **Byte footprint** | ~544 B in 1 tx (signature dominated by 34×16-B chains) | ~110 B in 1 tx — Bitcoin P2WPKH or Ethereum (65 B r‖s‖v) |
 | **Computation** | ~34 chains × avg ~127 hashes to verify (~4k sha256, ~µs) — no curve math | 1 ECDSA verify (double scalar multiplication, ~50–100 µs) |
 | **Post-quantum** | Resistant (hash-based); Grover halves strength only | Broken by Shor's algorithm |
-| **Blockchain ops** | 1 tx; single signed payment; `P` rotates to next WOTS+ root | 1 tx; two balance writes |
+| **Blockchain ops** | 1 tx; single signed payment; leaf advances, `P` rotates to a new tree at the threshold | 1 tx; two balance writes |
 
 - **You pay:** a much larger signature and one-time keys (each account must
   rotate to a fresh root every spend).
@@ -97,43 +102,55 @@ The node RPC is then at `localhost:26657`.
 ./sealstore-cli wallets                          # list wallets (address)
 ./sealstore-cli wallet                           # create a wallet (random seed)
 ./sealstore-cli transfer addr1 addr2 1 2         # a single WOTS+-signed payment
-./sealstore-cli account addr1                    # → balance, seq, P
+./sealstore-cli rotate addr1                     # emergency tree rotation
+./sealstore-cli account addr1                    # → balance, seq, tree/leaf, P
 ```
 
-## 💸 WOTS payments (accounts)
+## 💸 WOTS+ payments (accounts)
 
 Payments are authorised by a **WOTS+ signature** — no ECDSA keys (see
 [`docs/wots-signed-payments.md`](docs/wots-signed-payments.md)). Accounts hold
-`{balance, seq, P}`; spending signs with the current key and rotates `P` to the
-next WOTS+ root, burning the spent one-time key.
+`{balance, seq, P}`; spending signs with the current leaf of the current WOTS+
+tree and proves membership with a Merkle auth path, advancing `seq` and burning
+the spent one-time key.
 
 > **Note (breaking change):** SealStore uses **WOTS+** (NIST FIPS 205 / SPHINCS+
 > inner one-time signature), not classic WOTS. WOTS+ keys are derived under the
-> domain string `"sealstore-wots+-v2"`, so roots/addresses from older schemes
-> are invalid — an upgrade invalidates all previously issued addresses.
+> domain string `"sealstore-wots+-v2"` and packed into Merkle trees
+> (`"sealstore-merkle-v1"`), so roots/addresses from older schemes are invalid —
+> an upgrade invalidates all previously issued addresses.
 
-**The address is the first WOTS root.** A public address is exactly 64 hex
-chars — `WOTSRoot(seed, 0)`, the first root of the wallet's key chain. The
-address *is* the account id. Accounts come into existence in two ways:
-pre-credited in the genesis `app_state`, or lazily when they receive their first
-payment — either way the account is keyed by the address with auth hash `P`
-seeded from the address bytes (so `P` equals the address until the first spend
-rotates it). Anything that isn't a 64-hex address is rejected — the chain never
-invents a hash, since funds sent to a hash whose seed nobody knows would be
-locked forever.
+**The address is the first WOTS+ tree root.** A public address is exactly 64
+hex chars — `WOTSTreeRoot(seed, 0)`, the Merkle root of the wallet's first tree
+of 256 WOTS+ roots. The address *is* the account id. Accounts come into
+existence in two ways: pre-credited in the genesis `app_state`, or lazily when
+they receive their first payment — either way the account is keyed by the
+address with auth hash `P` seeded from the address bytes (so `P` equals the
+address until the first spend). Anything that isn't a 64-hex address is
+rejected — the chain never invents a hash, since funds sent to a hash whose seed
+nobody knows would be locked forever.
 
 **Funds move one way:** a single `SignPaymentTx`. The wallet fetches the
-account's `seq`, builds the payment body (`seq + 1`), and signs the hash of the
-body **plus** `next_root` with the key at index `seq` (whose root equals the
-stored `P`), carrying `next_root = WOTSRoot(seed, seq+1)` to rotate to. Because
-`next_root` is inside the signed digest, it is authenticated by the signature —
-an attacker cannot substitute a garbage root to lock the account. The chain
-verifies the signature against `P`, applies the transfers, then sets `P =
-next_root` and advances `seq`.
+account's `seq`, derives `tree = seq/T` and `leaf = seq%T` (T = 204 payment
+slots per tree), builds the payment body (`seq + 1`), and signs the hash of the
+body **plus** `next_tree_root` with the key at global index `tree*256 + leaf`,
+carrying the Merkle **auth path** proving that leaf belongs to the stored tree
+root `P`. When `leaf` reaches the last payment slot the tx must carry
+`next_tree_root = WOTSTreeRoot(seed, tree+1)` and the account rotates to a
+fresh tree. Because `next_tree_root` is inside the signed digest, it is
+authenticated by the signature — an attacker cannot substitute a garbage root
+to lock the account. The chain verifies the signature against `P`, applies the
+transfers, then advances `seq` (and rotates `P` at the threshold).
+
+**Emergency rotation:** a `RotateTreeTx` rotates the account to a fresh tree at
+any time without moving funds. It is signed by a random **reserve leaf**
+(`[T, 256)`, which payments never touch), so an attacker who has learned some
+spent payment leaves still cannot forge a rotation — the emergency switch for a
+compromised tree.
 
 **Wallets** store only the seed locally (`~/.sealstore-cli/wallets/`, one file
-per address); every WOTS+ key is derived deterministically from it and never
-leaves your machine. Commands identify a wallet by its full address:
+per address); every WOTS+ key and tree is derived deterministically from it and
+never leaves your machine. Commands identify a wallet by its full address:
 
 ```bash
 ./sealstore-cli wallet -                  # create a wallet (random seed)
@@ -146,12 +163,13 @@ leaves your machine. Commands identify a wallet by its full address:
 ```bash
 ./sealstore-cli transfer <from-address> <to-address> 10 1
 # → amount 10, fee 1
-./sealstore-cli account <to-address>      # balance=10 seq=0 P=<its address>
-./sealstore-cli account <from-address>    # balance, seq=1, P=<rotated to next root>
+./sealstore-cli account <to-address>      # balance=10 seq=0 tree=0 leaf=0 P=<its address>
+./sealstore-cli account <from-address>    # balance, seq=1, tree=0 leaf=1, P=<tree 0 root>
+./sealstore-cli rotate <from-address>     # emergency tree rotation (no funds moved)
 ```
 
 Replaying a transaction (stale `seq`), reusing a spent key, or substituting the
-payee all fail — the signature binds the exact body and `P` has rotated.
+payee all fail — the signature binds the exact body and the leaf has advanced.
 
 ## ✅ Tests
 

@@ -21,14 +21,39 @@ message Payment {
   uint64 fee = 4;
 }
 
-// SignPaymentTx authorises a payment with a WOTS signature over the payment
-// body. The account's stored auth hash is the WOTS root whose secret the
-// signer knows; `sig` verifies under that root, and `next_root` is the WOTS
-// root to rotate the account to so the spent key cannot be reused.
+// SignPaymentTx authorises a payment with a WOTS+ signature over the payment
+// body. The account's stored auth hash is the Merkle root of a tree of WOTS+
+// keys; `sig` is made by the key at leaf `seq % TreeThreshold` of the current
+// tree, and `auth_path` proves that leaf's WOTS+ root is committed to by the
+// stored root. When the current tree's payment slots are exhausted
+// (seq % TreeThreshold == TreeThreshold-1) `next_tree_root` must carry the
+// root of the next tree to rotate to; otherwise it must be empty.
 message SignPaymentTx {
   Payment body = 1;
   bytes sig = 2;
-  bytes next_root = 3;
+  repeated bytes auth_path = 3; // Merkle authentication path, bottom-up
+  bytes next_tree_root = 4;     // present only at the rotation threshold
+}
+
+// RotateTreeBody is the body of an emergency tree rotation: the account, the
+// reserve leaf used to authorise it, and the root of the tree to rotate to.
+// Its canonical encoding is what the WOTS+ signature binds.
+message RotateTreeBody {
+  bytes from = 1;
+  uint64 leaf = 2;          // a reserve leaf in [TreeThreshold, TreeSize)
+  bytes next_tree_root = 3; // the new tree root (32 raw bytes)
+}
+
+// RotateTreeTx rotates an account to a fresh WOTS+ tree without moving any
+// funds. It is the emergency switch for a compromised tree: it is signed by
+// any unused reserve leaf of the current tree (which payments never touch),
+// so an attacker who has learned some spent payment leaves still cannot forge
+// a rotation. On success the account's auth hash becomes next_tree_root and
+// the spent tree is discarded.
+message RotateTreeTx {
+  RotateTreeBody body = 1;
+  bytes sig = 2;
+  repeated bytes auth_path = 3; // Merkle authentication path, bottom-up
 }
 
 // AccountState is the mutable on-chain state of one account, stored as the
@@ -36,7 +61,7 @@ message SignPaymentTx {
 message AccountState {
   uint64 balance = 1;
   uint64 seq = 2; // monotonically increasing; anti-replay and ordering
-  bytes p = 3;    // the current WOTS auth root (32 raw bytes)
+  bytes p = 3;    // the current WOTS+ tree root (32 raw bytes)
 }
 
 // Tx is the wire envelope for every transaction. Its oneof is the only way
@@ -44,5 +69,6 @@ message AccountState {
 message Tx {
   oneof payload {
     SignPaymentTx sign_payment = 1;
+    RotateTreeTx rotate_tree = 2;
   }
 }

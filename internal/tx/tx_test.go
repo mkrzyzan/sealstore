@@ -9,7 +9,7 @@ import (
 
 func TestParseEmpty(t *testing.T) {
 	for _, raw := range [][]byte{nil, {}} {
-		if _, err := Parse(raw); err == nil {
+		if _, _, err := Parse(raw); err == nil {
 			t.Errorf("Parse(%v) succeeded, want error", raw)
 		}
 	}
@@ -20,7 +20,7 @@ func TestParseMalformed(t *testing.T) {
 		[]byte("nonsense"),             // not a valid protobuf transaction
 		[]byte{0x0a, 0x02, 0x00, 0x00}, // truncated embedded SignPaymentTx
 	} {
-		if _, err := Parse(raw); err == nil {
+		if _, _, err := Parse(raw); err == nil {
 			t.Errorf("Parse(%x) succeeded, want error", raw)
 		}
 	}
@@ -63,18 +63,20 @@ func TestRoundTripSignPayment(t *testing.T) {
 	params := DefaultParams()
 	seed := []byte("some-seed")
 	body := &Payment{From: []byte(hexAddr(0xaa)), Seq: 1, Transfers: []*Transfer{{To: []byte(hexAddr(0xbb)), Amount: 10}}, Fee: 5}
-	next := params.WOTSRoot(seed, 1)
+	next := params.WOTSTreeRoot(seed, 1)
+	path := params.WOTSTreeAuthPath(seed, 0, 0)
 	in := &SignPaymentTx{
-		Body:     body,
-		Sig:      params.WOTSSign(seed, 0, SignDigest(body, next[:])),
-		NextRoot: next[:],
+		Body:         body,
+		Sig:          params.WOTSSign(seed, 0, SignDigest(body, next[:])),
+		AuthPath:     authPathBytesForTest(path),
+		NextTreeRoot: next[:],
 	}
 
 	raw, err := EncodeTx(in)
 	if err != nil {
 		t.Fatalf("EncodeTx: %v", err)
 	}
-	out, err := Parse(raw)
+	out, _, err := Parse(raw)
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
@@ -87,9 +89,64 @@ func TestRoundTripSignPayment(t *testing.T) {
 	if !bytes.Equal(out.Sig, in.Sig) {
 		t.Errorf("Sig = %x, want %x", out.Sig, in.Sig)
 	}
-	if !bytes.Equal(out.NextRoot, in.NextRoot) {
-		t.Errorf("NextRoot = %x, want %x", out.NextRoot, in.NextRoot)
+	if len(out.AuthPath) != len(in.AuthPath) {
+		t.Errorf("AuthPath len = %d, want %d", len(out.AuthPath), len(in.AuthPath))
 	}
+	for i := range in.AuthPath {
+		if !bytes.Equal(out.AuthPath[i], in.AuthPath[i]) {
+			t.Errorf("AuthPath[%d] = %x, want %x", i, out.AuthPath[i], in.AuthPath[i])
+		}
+	}
+	if !bytes.Equal(out.NextTreeRoot, in.NextTreeRoot) {
+		t.Errorf("NextTreeRoot = %x, want %x", out.NextTreeRoot, in.NextTreeRoot)
+	}
+}
+
+func TestRoundTripRotateTree(t *testing.T) {
+	params := DefaultParams()
+	seed := []byte("some-seed")
+	next := params.WOTSTreeRoot(seed, 1)
+	body := &RotateTreeBody{
+		From:         []byte(hexAddr(0xaa)),
+		Leaf:         220,
+		NextTreeRoot: next[:],
+	}
+	path := params.WOTSTreeAuthPath(seed, 0, 220)
+	in := &RotateTreeTx{
+		Body:     body,
+		Sig:      params.WOTSSign(seed, 220, RotateDigest(body)),
+		AuthPath: authPathBytesForTest(path),
+	}
+
+	raw, err := EncodeRotateTree(in)
+	if err != nil {
+		t.Fatalf("EncodeRotateTree: %v", err)
+	}
+	_, out, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if !bytes.Equal(out.Body.From, in.Body.From) || out.Body.Leaf != in.Body.Leaf {
+		t.Errorf("Body = %+v, want %+v", out.Body, in.Body)
+	}
+	if !bytes.Equal(out.Body.NextTreeRoot, in.Body.NextTreeRoot) {
+		t.Errorf("NextTreeRoot = %x, want %x", out.Body.NextTreeRoot, in.Body.NextTreeRoot)
+	}
+	if !bytes.Equal(out.Sig, in.Sig) {
+		t.Errorf("Sig = %x, want %x", out.Sig, in.Sig)
+	}
+	if len(out.AuthPath) != len(in.AuthPath) {
+		t.Errorf("AuthPath len = %d, want %d", len(out.AuthPath), len(in.AuthPath))
+	}
+}
+
+// authPathBytesForTest converts a fixed-size auth path into the wire form.
+func authPathBytesForTest(path [][32]byte) [][]byte {
+	out := make([][]byte, len(path))
+	for i, p := range path {
+		out[i] = p[:]
+	}
+	return out
 }
 
 func TestPayHashDeterministic(t *testing.T) {

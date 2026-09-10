@@ -34,6 +34,34 @@ func TestParamsDefaults(t *testing.T) {
 	if p.SigLen() != 34*16 {
 		t.Errorf("SigLen = %d, want %d", p.SigLen(), 34*16)
 	}
+	if p.TreeSize != 256 {
+		t.Errorf("TreeSize = %d, want 256", p.TreeSize)
+	}
+	if p.TreeThreshold != 204 {
+		t.Errorf("TreeThreshold = %d, want 204", p.TreeThreshold)
+	}
+}
+
+func TestParamsValidate(t *testing.T) {
+	good := DefaultParams()
+	if err := good.Validate(); err != nil {
+		t.Fatalf("DefaultParams invalid: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*Params)
+	}{
+		{"tree size not power of two", func(p *Params) { p.TreeSize = 100 }},
+		{"tree size zero", func(p *Params) { p.TreeSize = 0 }},
+		{"threshold zero", func(p *Params) { p.TreeThreshold = 0 }},
+		{"threshold above size", func(p *Params) { p.TreeThreshold = 300 }},
+	} {
+		p := DefaultParams()
+		tc.mutate(&p)
+		if err := p.Validate(); err == nil {
+			t.Errorf("%s: Validate succeeded, want error", tc.name)
+		}
+	}
 }
 
 func TestWOTSSignVerify(t *testing.T) {
@@ -62,6 +90,90 @@ func TestWOTSRootDeterministicAndDistinct(t *testing.T) {
 	}
 	if p.WOTSRoot([]byte("a"), 0) == p.WOTSRoot([]byte("b"), 0) {
 		t.Error("WOTSRoot same across seeds, want distinct")
+	}
+}
+
+func TestWOTSPublicKeyReconstructsRoot(t *testing.T) {
+	p := DefaultParams()
+	seed := []byte("seed")
+	digest := [32]byte{0x11, 0x22}
+	root := p.WOTSRoot(seed, 0)
+	sig := p.WOTSSign(seed, 0, digest)
+	got, ok := p.WOTSPublicKey(digest, sig)
+	if !ok {
+		t.Fatal("WOTSPublicKey rejected a valid signature")
+	}
+	if got != root {
+		t.Errorf("WOTSPublicKey = %x, want %x", got, root)
+	}
+	// A malformed signature reports ok=false.
+	if _, ok := p.WOTSPublicKey(digest, sig[:len(sig)-1]); ok {
+		t.Error("WOTSPublicKey accepted a truncated signature")
+	}
+}
+
+func TestWOTSTreeRootDeterministicAndDistinct(t *testing.T) {
+	p := DefaultParams()
+	seed := []byte("seed")
+	if p.WOTSTreeRoot(seed, 0) != p.WOTSTreeRoot(seed, 0) {
+		t.Error("WOTSTreeRoot not deterministic for same seed/tree")
+	}
+	if p.WOTSTreeRoot(seed, 0) == p.WOTSTreeRoot(seed, 1) {
+		t.Error("WOTSTreeRoot same across trees, want distinct")
+	}
+	if p.WOTSTreeRoot([]byte("a"), 0) == p.WOTSTreeRoot([]byte("b"), 0) {
+		t.Error("WOTSTreeRoot same across seeds, want distinct")
+	}
+}
+
+func TestWOTSTreeAuthPathRoundTrip(t *testing.T) {
+	// A signature by leaf `leaf` of tree `tree`, combined with the auth path,
+	// must verify against the tree root — the exact flow the chain runs.
+	p := DefaultParams()
+	seed := []byte("seed")
+	digest := [32]byte{0x33, 0x44}
+
+	for _, tree := range []uint64{0, 1, 5} {
+		root := p.WOTSTreeRoot(seed, tree)
+		for _, leaf := range []int{0, 1, 100, 203, 255} {
+			keyIndex := tree*uint64(p.TreeSize) + uint64(leaf)
+			sig := p.WOTSSign(seed, keyIndex, digest)
+			leafRoot, ok := p.WOTSPublicKey(digest, sig)
+			if !ok {
+				t.Fatalf("WOTSPublicKey rejected a valid signature (tree %d leaf %d)", tree, leaf)
+			}
+			path := p.WOTSTreeAuthPath(seed, tree, leaf)
+			wire := make([][]byte, len(path))
+			for i, s := range path {
+				wire[i] = s[:]
+			}
+			if !MerkleVerify(root, leafRoot[:], leaf, p.TreeSize, wire) {
+				t.Errorf("MerkleVerify failed for tree %d leaf %d", tree, leaf)
+			}
+		}
+	}
+}
+
+func TestWOTSTreeAuthPathWrongLeaf(t *testing.T) {
+	// The auth path for one leaf must not verify a signature made by a
+	// different leaf of the same tree.
+	p := DefaultParams()
+	seed := []byte("seed")
+	digest := [32]byte{0x55}
+	root := p.WOTSTreeRoot(seed, 0)
+
+	sigA := p.WOTSSign(seed, 1, digest) // leaf 1
+	leafRootA, ok := p.WOTSPublicKey(digest, sigA)
+	if !ok {
+		t.Fatal("WOTSPublicKey rejected a valid signature")
+	}
+	pathB := p.WOTSTreeAuthPath(seed, 0, 2) // path for leaf 2
+	wireB := make([][]byte, len(pathB))
+	for i, s := range pathB {
+		wireB[i] = s[:]
+	}
+	if MerkleVerify(root, leafRootA[:], 2, p.TreeSize, wireB) {
+		t.Error("leaf 1's signature verified with leaf 2's auth path, want false")
 	}
 }
 

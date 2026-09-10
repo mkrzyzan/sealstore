@@ -1,5 +1,5 @@
 // Command sealstore-cli is a tiny command-line client for the sealstore
-// WOTS-signed-payments ABCI app. It talks to the running CometBFT node via
+// WOTS+-signed-payments ABCI app. It talks to the running CometBFT node via
 // the official RPC client.
 //
 // Usage:
@@ -8,12 +8,13 @@
 //	cli health                # one-shot command
 //	cli history
 //
-// WOTS payment scheme:
+// WOTS+ payment scheme:
 //
 //	cli wallet [seed|-]                                 # create a wallet
 //	cli wallets                                         # list wallets
 //	cli transfer <from-address> <to-address> <amount> <fee>
-//	                                                    # a single WOTS-signed payment
+//	                                                    # a single WOTS+-signed payment
+//	cli rotate <address>                                # emergency tree rotation
 //	cli account <address>                               # inspect an account
 package main
 
@@ -26,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -135,6 +137,11 @@ func (c *Cli) handle(line string) error {
 			return fmt.Errorf("usage: transfer <from-address> <to-address> <amount> <fee>")
 		}
 		return c.Transfer(fields[1], fields[2], fields[3], fields[4])
+	case "rotate":
+		if len(fields) != 2 {
+			return fmt.Errorf("usage: rotate <address>")
+		}
+		return c.Rotate(fields[1])
 	case "account":
 		if len(fields) != 2 {
 			return fmt.Errorf("usage: account <address>")
@@ -208,11 +215,11 @@ type wallet struct {
 	Seed string `json:"seed"`
 }
 
-// address returns the public receiving address: the first WOTS root derived
-// from the seed. It is its own on-chain account key and seeds the account's
-// auth hash P at first credit; the wallet holds the seed.
+// address returns the public receiving address: the Merkle root of the first
+// WOTS+ tree derived from the seed. It is its own on-chain account key and
+// seeds the account's auth hash P at first credit; the wallet holds the seed.
 func (w *wallet) address() string {
-	r := tx.DefaultParams().WOTSRoot([]byte(w.Seed), 0)
+	r := tx.DefaultParams().WOTSTreeRoot([]byte(w.Seed), 0)
 	return hex.EncodeToString(r[:])
 }
 
@@ -301,10 +308,12 @@ func (c *Cli) Wallets() error {
 	return nil
 }
 
-// Transfer signs and submits a single WOTS-signed payment from the wallet at
-// `fromAddr`. It derives the key at the account's current sequence index (whose
-// root must be the stored P), signs the payment body, and carries the next
-// WOTS root to rotate to.
+// Transfer signs and submits a single WOTS+-signed payment from the wallet at
+// `fromAddr`. It derives the key at the account's current leaf (whose WOTS+
+// root is committed to by the stored tree root P), signs the payment body, and
+// carries the Merkle auth path proving that leaf belongs to the tree. When the
+// current tree's payment slots are exhausted it also carries the next tree
+// root to rotate to.
 func (c *Cli) Transfer(fromAddr, toAddr, amountStr, feeStr string) error {
 	w, err := loadWallet(fromAddr)
 	if err != nil {
@@ -332,12 +341,22 @@ func (c *Cli) Transfer(fromAddr, toAddr, amountStr, feeStr string) error {
 		Fee:       fee,
 	}
 	params := tx.DefaultParams()
-	index := a.Seq // the current WOTS root (index a.Seq) is what P holds
-	nextRoot := params.WOTSRoot([]byte(w.Seed), index+1)
+	tree := a.Seq / uint64(params.TreeThreshold)
+	leaf := int(a.Seq % uint64(params.TreeThreshold))
+	keyIndex := tree*uint64(params.TreeSize) + uint64(leaf)
+
+	// At the last payment slot the tx must carry the next tree root; below it
+	// the rotation target is empty.
+	var nextTreeRoot []byte
+	if leaf == params.TreeThreshold-1 {
+		next := params.WOTSTreeRoot([]byte(w.Seed), tree+1)
+		nextTreeRoot = next[:]
+	}
 	msg := &tx.SignPaymentTx{
-		Body:     body,
-		Sig:      params.WOTSSign([]byte(w.Seed), index, tx.SignDigest(body, nextRoot[:])),
-		NextRoot: nextRoot[:],
+		Body:         body,
+		Sig:          params.WOTSSign([]byte(w.Seed), keyIndex, tx.SignDigest(body, nextTreeRoot)),
+		AuthPath:     authPathBytes(params.WOTSTreeAuthPath([]byte(w.Seed), tree, leaf)),
+		NextTreeRoot: nextTreeRoot,
 	}
 	raw, err := tx.EncodeTx(msg)
 	if err != nil {
@@ -350,13 +369,81 @@ func (c *Cli) Transfer(fromAddr, toAddr, amountStr, feeStr string) error {
 	return nil
 }
 
-// Account prints an account's balance, seq and current WOTS root P.
+// Rotate submits an emergency tree rotation for the wallet at `fromAddr`. It
+// moves no funds: the wallet picks a random unused reserve leaf of the current
+// tree and signs the rotation with it, carrying the next tree root. On success
+// the account's auth hash becomes the new tree root and the old tree (whose
+// leaves may be compromised) is discarded.
+func (c *Cli) Rotate(fromAddr string) error {
+	w, err := loadWallet(fromAddr)
+	if err != nil {
+		return err
+	}
+	a, err := c.getAccount(w.address())
+	if err != nil {
+		return err
+	}
+	params := tx.DefaultParams()
+	tree := a.Seq / uint64(params.TreeThreshold)
+
+	leaf, err := randomReserveLeaf(params)
+	if err != nil {
+		return fmt.Errorf("rotate: picking reserve leaf: %w", err)
+	}
+	keyIndex := tree*uint64(params.TreeSize) + uint64(leaf)
+	next := params.WOTSTreeRoot([]byte(w.Seed), tree+1)
+	body := &tx.RotateTreeBody{
+		From:         []byte(w.address()),
+		Leaf:         uint64(leaf),
+		NextTreeRoot: next[:],
+	}
+	msg := &tx.RotateTreeTx{
+		Body:     body,
+		Sig:      params.WOTSSign([]byte(w.Seed), keyIndex, tx.RotateDigest(body)),
+		AuthPath: authPathBytes(params.WOTSTreeAuthPath([]byte(w.Seed), tree, leaf)),
+	}
+	raw, err := tx.EncodeRotateTree(msg)
+	if err != nil {
+		return fmt.Errorf("rotate: marshal: %w", err)
+	}
+	if err := c.broadcast(types.Tx(raw)); err != nil {
+		return fmt.Errorf("rotate: %w", err)
+	}
+	fmt.Printf("tree rotated for %s (leaf=%d, now in tree %d)\n", w.address(), leaf, tree+1)
+	return nil
+}
+
+// randomReserveLeaf picks a uniformly random leaf in the emergency reserve
+// [TreeThreshold, TreeSize), which payments never touch.
+func randomReserveLeaf(params tx.Params) (int, error) {
+	n := big.NewInt(int64(params.TreeSize - params.TreeThreshold))
+	r, err := rand.Int(rand.Reader, n)
+	if err != nil {
+		return 0, err
+	}
+	return params.TreeThreshold + int(r.Int64()), nil
+}
+
+// authPathBytes converts a fixed-size Merkle auth path into the wire form.
+func authPathBytes(path [][32]byte) [][]byte {
+	out := make([][]byte, len(path))
+	for i, p := range path {
+		out[i] = p[:]
+	}
+	return out
+}
+
+// Account prints an account's balance, seq, derived tree/leaf and current tree
+// root P.
 func (c *Cli) Account(addr string) error {
 	a, err := c.getAccount(addr)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("account %s: balance=%d seq=%d P=%s\n", addr, a.Balance, a.Seq, hex.EncodeToString(a.P))
+	params := tx.DefaultParams()
+	tree := a.Seq / uint64(params.TreeThreshold)
+	leaf := a.Seq % uint64(params.TreeThreshold)
+	fmt.Printf("account %s: balance=%d seq=%d tree=%d leaf=%d P=%s\n", addr, a.Balance, a.Seq, tree, leaf, hex.EncodeToString(a.P))
 	return nil
 }
 
@@ -530,8 +617,9 @@ func printHelp() {
 	fmt.Println("                        print its address (64 hex chars)")
 	fmt.Println("  wallets               list local wallets")
 	fmt.Println("  transfer <from-address> <to-address> <amount> <fee>")
-	fmt.Println("                        send a single WOTS-signed payment")
-	fmt.Println("  account <address>     show balance, seq and the current WOTS root P")
+	fmt.Println("                        send a single WOTS+-signed payment")
+	fmt.Println("  rotate <address>      emergency tree rotation (no funds moved)")
+	fmt.Println("  account <address>     show balance, seq, tree/leaf and the current tree root P")
 	fmt.Println("  health                check the node RPC is responsive")
 	fmt.Println("  history               show previous commands")
 	fmt.Println("  help                  this help")

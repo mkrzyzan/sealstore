@@ -25,30 +25,40 @@ import (
 	"sealstore/proto/sealstore"
 )
 
-// Transfer, Payment and SignPaymentTx are the generated protobuf messages.
+// Transfer, Payment, SignPaymentTx, RotateTreeBody and RotateTreeTx are the
+// generated protobuf messages.
 type (
-	Transfer      = sealstore.Transfer
-	Payment       = sealstore.Payment
-	SignPaymentTx = sealstore.SignPaymentTx
+	Transfer        = sealstore.Transfer
+	Payment         = sealstore.Payment
+	SignPaymentTx   = sealstore.SignPaymentTx
+	RotateTreeBody  = sealstore.RotateTreeBody
+	RotateTreeTx    = sealstore.RotateTreeTx
 )
 
 // Parse decodes a raw transaction (the Tx envelope) into the concrete payload.
-func Parse(raw []byte) (*SignPaymentTx, error) {
+func Parse(raw []byte) (*SignPaymentTx, *RotateTreeTx, error) {
 	var env sealstore.Tx
 	if err := proto.Unmarshal(raw, &env); err != nil {
-		return nil, fmt.Errorf("tx: malformed transaction: %w", err)
+		return nil, nil, fmt.Errorf("tx: malformed transaction: %w", err)
 	}
 	switch p := env.GetPayload().(type) {
 	case *sealstore.Tx_SignPayment:
-		return p.SignPayment, nil
+		return p.SignPayment, nil, nil
+	case *sealstore.Tx_RotateTree:
+		return nil, p.RotateTree, nil
 	default:
-		return nil, errors.New("tx: unknown or empty transaction")
+		return nil, nil, errors.New("tx: unknown or empty transaction")
 	}
 }
 
 // EncodeTx wraps the payload in the Tx envelope and marshals it.
 func EncodeTx(m *SignPaymentTx) ([]byte, error) {
 	return proto.Marshal(&sealstore.Tx{Payload: &sealstore.Tx_SignPayment{SignPayment: m}})
+}
+
+// EncodeRotateTree wraps the payload in the Tx envelope and marshals it.
+func EncodeRotateTree(m *RotateTreeTx) ([]byte, error) {
+	return proto.Marshal(&sealstore.Tx{Payload: &sealstore.Tx_RotateTree{RotateTree: m}})
 }
 
 // PayHash is the hash of the canonical payment body. The canonical body is the
@@ -64,20 +74,33 @@ func PayHash(p *Payment) [32]byte {
 }
 
 // SignDigest is the message a WOTS signature actually signs: the canonical
-// payment body and the NextRoot it rotates to, hashed together. Binding the
-// rotation target into the signed digest prevents an attacker from taking a
-// valid signed payment and substituting a different NextRoot (e.g. garbage
-// that would lock the account forever); any change to the body or NextRoot
-// invalidates the signature.
-func SignDigest(p *Payment, nextRoot []byte) [32]byte {
+// payment body and the next_tree_root it rotates to, hashed together. Binding
+// the rotation target into the signed digest prevents an attacker from taking
+// a valid signed payment and substituting a different next_tree_root (e.g.
+// garbage that would lock the account forever); any change to the body or
+// next_tree_root invalidates the signature. Below the rotation threshold
+// nextTreeRoot is empty, so the digest is just the body hash.
+func SignDigest(p *Payment, nextTreeRoot []byte) [32]byte {
 	body, err := proto.Marshal(p)
 	if err != nil {
 		panic(fmt.Sprintf("tx: marshal payment: %v", err))
 	}
-	buf := make([]byte, 0, len(body)+len(nextRoot))
+	buf := make([]byte, 0, len(body)+len(nextTreeRoot))
 	buf = append(buf, body...)
-	buf = append(buf, nextRoot...)
+	buf = append(buf, nextTreeRoot...)
 	return sha256.Sum256(buf)
+}
+
+// RotateDigest is the message a RotateTreeTx signature signs: the canonical
+// encoding of the rotation body (from, leaf, next_tree_root). Binding the
+// rotation target and the reserve leaf into the signed digest prevents an
+// attacker from substituting either.
+func RotateDigest(b *RotateTreeBody) [32]byte {
+	body, err := proto.Marshal(b)
+	if err != nil {
+		panic(fmt.Sprintf("tx: marshal rotate body: %v", err))
+	}
+	return sha256.Sum256(body)
 }
 
 // hashLen is the length of a sha256 digest, the fixed-size payload of a commit.

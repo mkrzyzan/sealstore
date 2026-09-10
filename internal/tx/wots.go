@@ -14,6 +14,12 @@ import (
 // Each signature burns that key pair, so the account rotates to a fresh WOTS
 // root on every transaction (see processSignPayment in the app).
 //
+// Keys are packed into Merkle trees (see merkle.go): a tree of TreeSize WOTS+
+// roots is derived from the seed, and the account's auth hash P is the tree
+// root. Spending a leaf proves membership with a Merkle authentication path
+// instead of rotating a single root; when the payment leaves of a tree run
+// low, the account rotates to a fresh tree (see RotateTreeTx).
+//
 // Everything is derived deterministically from the wallet seed and the key
 // index, so no secrets are stored on disk: the i-th key pair's root is
 // `WOTSRoot(params, seed, i)` and the i-th signature is
@@ -37,13 +43,24 @@ type Params struct {
 	DigestLen int  // message digest length in bytes (32, sha256)
 	HashLen   int  // WOTS+ internal chain output length, n (16)
 	ChunkBits uint // bits per message chunk (8)
+
+	// TreeSize is the number of WOTS+ roots packed into one Merkle tree
+	// (256). The tree root is the account's auth hash P; spending a leaf
+	// proves membership with a Merkle authentication path.
+	TreeSize int
+	// TreeThreshold is the number of leaves usable by payments, counted from
+	// leaf 0. Leaves [0, TreeThreshold) are the payment slots; leaves
+	// [TreeThreshold, TreeSize) are the emergency reserve, spendable only by
+	// a RotateTreeTx. When the current payment leaf reaches TreeThreshold-1
+	// the next payment must carry next_tree_root to rotate to a fresh tree.
+	TreeThreshold int
 }
 
 // DefaultParams returns the standard parameters: a sha256 digest split into
 // 8-bit chunks over 16-byte WOTS+ chains, giving 32 message chunks plus a
-// 2-chunk checksum.
+// 2-chunk checksum, packed 256 per Merkle tree with an 80% payment threshold.
 func DefaultParams() Params {
-	return Params{DigestLen: 32, HashLen: 16, ChunkBits: 8}
+	return Params{DigestLen: 32, HashLen: 16, ChunkBits: 8, TreeSize: 256, TreeThreshold: 204}
 }
 
 // Base is the number of distinct chunk values (2^ChunkBits).
@@ -90,6 +107,12 @@ func (p Params) Validate() error {
 	}
 	if p.Base() > 256 || p.Base() == 1 {
 		return errors.New("tx: WOTS base out of range")
+	}
+	if p.TreeSize <= 0 || p.TreeSize&(p.TreeSize-1) != 0 {
+		return errors.New("tx: WOTS tree size must be a positive power of two")
+	}
+	if p.TreeThreshold <= 0 || p.TreeThreshold > p.TreeSize {
+		return errors.New("tx: WOTS tree threshold must be in (0, tree size]")
 	}
 	return nil
 }
@@ -244,12 +267,14 @@ func (p Params) WOTSSign(seed []byte, k uint64, digest [32]byte) []byte {
 	return sig
 }
 
-// WOTSVerify checks that sig is a valid WOTS signature of digest under root. It
-// reconstructs each chain's public value from the signature and confirms they
-// hash to root. It needs no separate public key.
-func (p Params) WOTSVerify(root [32]byte, digest [32]byte, sig []byte) bool {
+// WOTSPublicKey reconstructs the WOTS+ public key (the root) from a signature
+// of digest, without needing the seed. The bool reports whether the signature
+// had the expected length; a malformed signature yields the zero root and
+// false. Callers compare the returned root against the key they expect.
+func (p Params) WOTSPublicKey(digest [32]byte, sig []byte) ([32]byte, bool) {
+	var out [32]byte
 	if len(sig) != p.SigLen() {
-		return false
+		return out, false
 	}
 	vals := p.chunkValues(digest)
 	pk := make([]byte, 0, p.numChains()*p.HashLen)
@@ -258,6 +283,54 @@ func (p Params) WOTSVerify(root [32]byte, digest [32]byte, sig []byte) bool {
 		h := p.applyChain(chunk, p.ChainLen()-v, p.ChainLen())
 		pk = append(pk, h...)
 	}
-	got := sha256.Sum256(pk)
-	return got == root
+	return sha256.Sum256(pk), true
+}
+
+// WOTSVerify checks that sig is a valid WOTS signature of digest under root. It
+// reconstructs each chain's public value from the signature and confirms they
+// hash to root. It needs no separate public key.
+func (p Params) WOTSVerify(root [32]byte, digest [32]byte, sig []byte) bool {
+	got, ok := p.WOTSPublicKey(digest, sig)
+	return ok && got == root
+}
+
+// ---- Merkle trees of WOTS+ roots ----
+
+// treeLeaves returns the TreeSize WOTS+ roots of the tree at index `tree`,
+// leaf j being the key derived at global index tree*TreeSize + j. Every leaf
+// is derived deterministically from the seed, so the wallet can rebuild the
+// tree (and any auth path) on demand without storing it.
+func (p Params) treeLeaves(seed []byte, tree uint64) [][]byte {
+	leaves := make([][]byte, p.TreeSize)
+	for j := 0; j < p.TreeSize; j++ {
+		r := p.WOTSRoot(seed, tree*uint64(p.TreeSize)+uint64(j))
+		leaves[j] = r[:]
+	}
+	return leaves
+}
+
+// WOTSTreeRoot returns the Merkle root of the WOTS+ tree at index `tree`: the
+// hash committing to all TreeSize WOTS+ roots derived from seed. For tree 0 it
+// is the account id (the address); the chain stores it as the account's auth
+// hash P.
+func (p Params) WOTSTreeRoot(seed []byte, tree uint64) [32]byte {
+	root, err := MerkleRoot(p.treeLeaves(seed, tree))
+	if err != nil {
+		// TreeSize is validated to be a positive power of two, so the Merkle
+		// tree always builds.
+		panic(err)
+	}
+	return root
+}
+
+// WOTSTreeAuthPath returns the bottom-up Merkle authentication path proving
+// that the WOTS+ root at leaf `leaf` of the tree at index `tree` is committed
+// to by WOTSTreeRoot(seed, tree). The wallet sends it with a signature made
+// by that leaf's key.
+func (p Params) WOTSTreeAuthPath(seed []byte, tree uint64, leaf int) [][32]byte {
+	path, err := MerkleAuthPath(p.treeLeaves(seed, tree), leaf)
+	if err != nil {
+		panic(err)
+	}
+	return path
 }
