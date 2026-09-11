@@ -37,8 +37,11 @@ func TestParamsDefaults(t *testing.T) {
 	if p.TreeSize != 256 {
 		t.Errorf("TreeSize = %d, want 256", p.TreeSize)
 	}
-	if p.TreeThreshold != 204 {
-		t.Errorf("TreeThreshold = %d, want 204", p.TreeThreshold)
+	if p.ClaimSize != 128 {
+		t.Errorf("ClaimSize = %d, want 128", p.ClaimSize)
+	}
+	if p.TxSize() != 128 {
+		t.Errorf("TxSize = %d, want 128", p.TxSize())
 	}
 }
 
@@ -53,8 +56,9 @@ func TestParamsValidate(t *testing.T) {
 	}{
 		{"tree size not power of two", func(p *Params) { p.TreeSize = 100 }},
 		{"tree size zero", func(p *Params) { p.TreeSize = 0 }},
-		{"threshold zero", func(p *Params) { p.TreeThreshold = 0 }},
-		{"threshold above size", func(p *Params) { p.TreeThreshold = 300 }},
+		{"claim region zero", func(p *Params) { p.ClaimSize = 0 }},
+		{"claim region at size", func(p *Params) { p.ClaimSize = 300 }},
+		{"claim region above size", func(p *Params) { p.ClaimSize = 300 }},
 	} {
 		p := DefaultParams()
 		tc.mutate(&p)

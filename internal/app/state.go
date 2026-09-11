@@ -80,7 +80,7 @@ func (m *SealStoreApp) FinalizeBlock(ctx context.Context, block *abcitypes.Reque
 	m.onGoingBlock = m.db.NewTransaction(true)
 
 	for i, rawTx := range block.Txs {
-		msg, rot, perr := tx.Parse(rawTx)
+		msg, rot, claim, perr := tx.Parse(rawTx)
 		var err error
 		if perr != nil {
 			err = perr
@@ -90,6 +90,9 @@ func (m *SealStoreApp) FinalizeBlock(ctx context.Context, block *abcitypes.Reque
 		} else if rot != nil {
 			log.Printf("RotateTreeTx: tree rotation for account (%s)", rot.Body.From)
 			err = m.processRotateTree(rot)
+		} else if claim != nil {
+			log.Printf("ClaimSeq: claim on account (%s)", claim.From)
+			err = m.processClaimSeq(claim)
 		} else {
 			err = errors.New("unknown or empty transaction")
 		}
@@ -155,7 +158,7 @@ func SealstoreAbciApp(db *badger.DB) *SealStoreApp {
 }
 
 func (app *SealStoreApp) isValid(rawTx []byte) uint32 {
-	if _, _, err := tx.Parse(rawTx); err != nil {
+	if _, _, _, err := tx.Parse(rawTx); err != nil {
 		return 1
 	}
 	return 0

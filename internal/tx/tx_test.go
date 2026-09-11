@@ -9,7 +9,7 @@ import (
 
 func TestParseEmpty(t *testing.T) {
 	for _, raw := range [][]byte{nil, {}} {
-		if _, _, err := Parse(raw); err == nil {
+		if _, _, _, err := Parse(raw); err == nil {
 			t.Errorf("Parse(%v) succeeded, want error", raw)
 		}
 	}
@@ -20,7 +20,7 @@ func TestParseMalformed(t *testing.T) {
 		[]byte("nonsense"),             // not a valid protobuf transaction
 		[]byte{0x0a, 0x02, 0x00, 0x00}, // truncated embedded SignPaymentTx
 	} {
-		if _, _, err := Parse(raw); err == nil {
+		if _, _, _, err := Parse(raw); err == nil {
 			t.Errorf("Parse(%x) succeeded, want error", raw)
 		}
 	}
@@ -76,7 +76,7 @@ func TestRoundTripSignPayment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeTx: %v", err)
 	}
-	out, _, err := Parse(raw)
+	out, _, _, err := Parse(raw)
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
@@ -108,13 +108,13 @@ func TestRoundTripRotateTree(t *testing.T) {
 	next := params.WOTSTreeRoot(seed, 1)
 	body := &RotateTreeBody{
 		From:         []byte(hexAddr(0xaa)),
-		Leaf:         220,
+		Seq:          128,
 		NextTreeRoot: next[:],
 	}
-	path := params.WOTSTreeAuthPath(seed, 0, 220)
+	path := params.WOTSTreeAuthPath(seed, 1, params.TxLeaf(128))
 	in := &RotateTreeTx{
 		Body:     body,
-		Sig:      params.WOTSSign(seed, 220, RotateDigest(body)),
+		Sig:      params.WOTSSign(seed, params.TxKeyIndex(128), RotateDigest(body)),
 		AuthPath: authPathBytesForTest(path),
 	}
 
@@ -122,15 +122,53 @@ func TestRoundTripRotateTree(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeRotateTree: %v", err)
 	}
-	_, out, err := Parse(raw)
+	_, out, _, err := Parse(raw)
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	if !bytes.Equal(out.Body.From, in.Body.From) || out.Body.Leaf != in.Body.Leaf {
+	if !bytes.Equal(out.Body.From, in.Body.From) || out.Body.Seq != in.Body.Seq {
 		t.Errorf("Body = %+v, want %+v", out.Body, in.Body)
 	}
 	if !bytes.Equal(out.Body.NextTreeRoot, in.Body.NextTreeRoot) {
 		t.Errorf("NextTreeRoot = %x, want %x", out.Body.NextTreeRoot, in.Body.NextTreeRoot)
+	}
+	if !bytes.Equal(out.Sig, in.Sig) {
+		t.Errorf("Sig = %x, want %x", out.Sig, in.Sig)
+	}
+	if len(out.AuthPath) != len(in.AuthPath) {
+		t.Errorf("AuthPath len = %d, want %d", len(out.AuthPath), len(in.AuthPath))
+	}
+}
+
+func TestRoundTripClaimSeq(t *testing.T) {
+	params := DefaultParams()
+	seed := []byte("some-seed")
+	from := []byte(hexAddr(0xaa))
+	commitment := [32]byte{0x0f, 0x1e}
+	seq := uint64(1)
+	digest := ClaimDigest(from, seq, commitment[:])
+	path := params.WOTSTreeAuthPath(seed, 0, params.ClaimLeaf(seq))
+	in := &ClaimSeq{
+		From:       from,
+		Seq:        seq,
+		Commitment: commitment[:],
+		Sig:        params.WOTSSign(seed, params.ClaimKeyIndex(seq), digest),
+		AuthPath:   authPathBytesForTest(path),
+	}
+
+	raw, err := EncodeClaimSeq(in)
+	if err != nil {
+		t.Fatalf("EncodeClaimSeq: %v", err)
+	}
+	_, _, out, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if !bytes.Equal(out.From, in.From) || out.Seq != in.Seq {
+		t.Errorf("Body = %+v, want %+v", out, in)
+	}
+	if !bytes.Equal(out.Commitment, in.Commitment) {
+		t.Errorf("Commitment = %x, want %x", out.Commitment, in.Commitment)
 	}
 	if !bytes.Equal(out.Sig, in.Sig) {
 		t.Errorf("Sig = %x, want %x", out.Sig, in.Sig)

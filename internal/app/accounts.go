@@ -92,6 +92,17 @@ func root32(p []byte) ([32]byte, error) {
 	return out, nil
 }
 
+// matchesCommitment reports whether the fixed-size digest equals the stored
+// reservation commitment (a 32-byte byte slice).
+func matchesCommitment(digest [32]byte, commitment []byte) bool {
+	if len(commitment) != 32 {
+		return false
+	}
+	var stored [32]byte
+	copy(stored[:], commitment)
+	return digest == stored
+}
+
 // validateTreeRoot checks a next_tree_root carried in a transaction is exactly
 // a 32-byte sha256 digest (a tree root).
 func validateTreeRoot(root []byte) error {
@@ -164,13 +175,73 @@ func (m *SealStoreApp) applyGenesis(appState []byte) error {
 	return txn.Commit()
 }
 
-// processSignPayment authorises and applies a WOTS+-signed payment. It verifies
-// the signature against the account's current auth hash P (the root of a
-// Merkle tree of WOTS+ keys), proving the spent leaf is committed to by that
-// root, applies the transfers, then advances the leaf. When the current tree's
-// payment slots are exhausted (leaf == TreeThreshold-1) the transaction must
-// carry next_tree_root and P rotates to a fresh tree, so spent keys are never
-// reused.
+// processClaimSeq reserves the next WOTS+ sequence for a follow-up settle
+// (SignPaymentTx or RotateTreeTx). It is the first half of a two-phase send.
+//
+// A claim is "relaxed": a forged or colliding claim is harmless because it can
+// at most reserve the sequence, and the rightful owner re-claims it next. But
+// claims are still authenticated by a WOTS+ key in the claim region
+// [0, ClaimSize), so an attacker who does not hold the wallet seed cannot forge
+// one, which prevents spam and DoS. The chain grants each sequence to exactly
+// one claim: it requires seq == state.Seq and no outstanding reservation, then
+// records Pending{seq, commitment}. The commitment binds the exact settle
+// message that may use the sequence, so a claimed index cannot later be
+// redirected to a different message.
+func (m *SealStoreApp) processClaimSeq(c *tx.ClaimSeq) error {
+	acct := c.From
+	if _, err := tx.ParseAddress(acct); err != nil {
+		return err
+	}
+	state, err := loadAccount(m.onGoingBlock, acct)
+	if err != nil {
+		return err
+	}
+	if state == nil {
+		return errors.New("claim: account does not exist")
+	}
+	if state.Pending != nil {
+		return errors.New("claim: sequence already reserved")
+	}
+	if c.Seq != state.Seq {
+		return errors.New("claim: sequence out of order or replay")
+	}
+	if err := validateTreeRoot(c.Commitment); err != nil {
+		return errors.New("claim: commitment must be 32 bytes")
+	}
+
+	// Authorisation: the WOTS+ signature reconstructs the claim leaf's root,
+	// whose Merkle auth path must lead to the stored tree root P.
+	params := tx.DefaultParams()
+	digest := tx.ClaimDigest(acct, c.Seq, c.Commitment)
+	leafRoot, ok := params.WOTSPublicKey(digest, c.Sig)
+	if !ok {
+		return errors.New("claim: WOTS+ signature has wrong length")
+	}
+	root, err := root32(state.P)
+	if err != nil {
+		return err
+	}
+	if !tx.MerkleVerify(root, leafRoot[:], params.ClaimLeaf(c.Seq), params.TreeSize, c.AuthPath) {
+		return errors.New("claim: WOTS+ signature does not verify against the tree root")
+	}
+
+	state.Pending = &sealstore.Reservation{Seq: c.Seq, Commitment: c.Commitment}
+	val, err := marshalAccount(state)
+	if err != nil {
+		return err
+	}
+	return m.onGoingBlock.Set(accountKey(acct), val)
+}
+
+// processSignPayment authorises and applies a WOTS+-signed payment, settling a
+// previously-claimed sequence. It is a "critical" message: its WOTS+ key is in
+// the transaction region [ClaimSize, TreeSize) and is used exactly once, so the
+// chain only accepts it for a sequence that was first claimed (the claim's
+// commitment must match the signed digest). It verifies the signature against
+// the account's current auth hash P, applies the transfers, then advances the
+// sequence. When the current tree's transaction slots are exhausted
+// (AtRotationBound) the transaction must carry next_tree_root and P rotates to
+// a fresh tree, so spent keys are never reused.
 func (m *SealStoreApp) processSignPayment(s *tx.SignPaymentTx) error {
 	acct := s.Body.From
 	if _, err := tx.ParseAddress(acct); err != nil {
@@ -189,17 +260,24 @@ func (m *SealStoreApp) processSignPayment(s *tx.SignPaymentTx) error {
 		return errors.New("sign: account does not exist")
 	}
 
-	// Replay / ordering: the sequence must be exactly one past the stored one.
-	if s.Body.Seq != state.Seq+1 {
-		return errors.New("sign: sequence out of order or replay")
+	// A critical tx must settle an outstanding claim for exactly its seq, and
+	// the signed digest must match the commitment bound by that claim. Without
+	// this, a claimed sequence could be redirected to a different message.
+	if state.Pending == nil {
+		return errors.New("sign: no outstanding claim for this sequence")
+	}
+	if state.Pending.Seq != s.Body.Seq {
+		return errors.New("sign: sequence was not claimed, or out of order")
+	}
+	if !matchesCommitment(tx.SignDigest(s.Body, s.NextTreeRoot), state.Pending.Commitment) {
+		return errors.New("sign: message does not match the claimed commitment")
 	}
 
 	params := tx.DefaultParams()
-	leaf := int(state.Seq % uint64(params.TreeThreshold))
 
-	// Rotation rule: at the last payment leaf the tx must carry a fresh tree
-	// root; below it next_tree_root must be absent.
-	atThreshold := leaf == params.TreeThreshold-1
+	// Rotation rule: at the last transaction leaf the tx must carry a fresh
+	// tree root; below it next_tree_root must be absent.
+	atThreshold := params.AtRotationBound(s.Body.Seq)
 	if atThreshold {
 		if err := validateTreeRoot(s.NextTreeRoot); err != nil {
 			return err
@@ -208,7 +286,7 @@ func (m *SealStoreApp) processSignPayment(s *tx.SignPaymentTx) error {
 		return errors.New("sign: next_tree_root only allowed at the rotation threshold")
 	}
 
-	// Authorisation: the WOTS+ signature reconstructs the spent leaf's root,
+	// Authorisation: the WOTS+ signature reconstructs the spent tx leaf's root,
 	// whose Merkle auth path must lead to the stored tree root P. The digest
 	// signs the body and the rotation target together, so a substituted
 	// next_tree_root (that could otherwise lock the account) also fails.
@@ -222,7 +300,7 @@ func (m *SealStoreApp) processSignPayment(s *tx.SignPaymentTx) error {
 	if err != nil {
 		return err
 	}
-	if !tx.MerkleVerify(root, leafRoot[:], leaf, params.TreeSize, s.AuthPath) {
+	if !tx.MerkleVerify(root, leafRoot[:], params.TxLeaf(s.Body.Seq), params.TreeSize, s.AuthPath) {
 		return errors.New("sign: WOTS+ signature does not verify against the tree root")
 	}
 	log.Printf("SignPaymentTx: WOTS+ signature verified in %v", time.Since(start))
@@ -248,13 +326,14 @@ func (m *SealStoreApp) processSignPayment(s *tx.SignPaymentTx) error {
 		}
 	}
 
-	// Rotate to a fresh tree when the payment slots are exhausted; otherwise
-	// just advance the leaf within the current tree. The spent one-time key is
-	// burned either way.
+	// Rotate to a fresh tree when the transaction slots are exhausted;
+	// otherwise just advance the sequence within the current tree. The spent
+	// one-time key is burned either way.
 	if atThreshold {
 		state.P = s.NextTreeRoot
 	}
 	state.Seq += 1
+	state.Pending = nil
 	val, err := marshalAccount(state)
 	if err != nil {
 		return err
@@ -262,13 +341,13 @@ func (m *SealStoreApp) processSignPayment(s *tx.SignPaymentTx) error {
 	return m.onGoingBlock.Set(accountKey(acct), val)
 }
 
-// processRotateTree authorises and applies an emergency tree rotation. It moves
-// no funds: the wallet signs with any unused reserve leaf of the current tree
-// (payments never touch leaves [TreeThreshold, TreeSize)), so an attacker who
-// has learned some spent payment leaves still cannot forge a rotation. On
-// success P becomes next_tree_root and seq jumps to the start of the next
-// tree, discarding the old tree — a rotated tree's auth paths can never verify
-// again, which also makes the message replay-safe.
+// processRotateTree authorises and applies an emergency tree rotation, settling
+// a previously-claimed sequence. It moves no funds: like a payment it is a
+// "critical" message signed by the transaction-region key for the claimed
+// sequence, so its WOTS+ key is used exactly once. On success P becomes
+// next_tree_root and seq jumps to the start of the next tree, discarding the
+// old tree — a rotated tree's auth paths can never verify again, which also
+// makes the message replay-safe.
 func (m *SealStoreApp) processRotateTree(r *tx.RotateTreeTx) error {
 	acct := r.Body.From
 	if _, err := tx.ParseAddress(acct); err != nil {
@@ -282,19 +361,25 @@ func (m *SealStoreApp) processRotateTree(r *tx.RotateTreeTx) error {
 		return errors.New("rotate: account does not exist")
 	}
 
-	params := tx.DefaultParams()
-	// Only reserve leaves can authorise a rotation; payments never use them, so
-	// the leaf is guaranteed unused without tracking a spent-leaf bitmap.
-	if r.Body.Leaf < uint64(params.TreeThreshold) || r.Body.Leaf >= uint64(params.TreeSize) {
-		return errors.New("rotate: leaf must be in the emergency reserve")
+	// A critical tx must settle an outstanding claim for exactly its seq, and
+	// the signed digest must match the commitment bound by that claim.
+	if state.Pending == nil {
+		return errors.New("rotate: no outstanding claim for this sequence")
+	}
+	if state.Pending.Seq != r.Body.Seq {
+		return errors.New("rotate: sequence was not claimed, or out of order")
+	}
+	if !matchesCommitment(tx.RotateDigest(r.Body), state.Pending.Commitment) {
+		return errors.New("rotate: message does not match the claimed commitment")
 	}
 	if err := validateTreeRoot(r.Body.NextTreeRoot); err != nil {
 		return err
 	}
 
-	// Authorisation: the signature reconstructs the reserve leaf's root, whose
-	// auth path must lead to the stored tree root P. The digest binds the
-	// account, the leaf and the rotation target together.
+	// Authorisation: the signature reconstructs the tx leaf's root, whose auth
+	// path must lead to the stored tree root P. The digest binds the account,
+	// the sequence and the rotation target together.
+	params := tx.DefaultParams()
 	digest := tx.RotateDigest(r.Body)
 	start := time.Now()
 	leafRoot, ok := params.WOTSPublicKey(digest, r.Sig)
@@ -305,15 +390,17 @@ func (m *SealStoreApp) processRotateTree(r *tx.RotateTreeTx) error {
 	if err != nil {
 		return err
 	}
-	if !tx.MerkleVerify(root, leafRoot[:], int(r.Body.Leaf), params.TreeSize, r.AuthPath) {
+	if !tx.MerkleVerify(root, leafRoot[:], params.TxLeaf(r.Body.Seq), params.TreeSize, r.AuthPath) {
 		return errors.New("rotate: WOTS+ signature does not verify against the tree root")
 	}
 	log.Printf("RotateTreeTx: WOTS+ signature verified in %v", time.Since(start))
 
 	// Rotate to the next tree: P becomes the new root and seq jumps to the
-	// start of the next tree (tree = seq/T and leaf = seq%T stay derived).
+	// start of the next tree (tree = seq/ClaimSize and leaf = seq%ClaimSize
+	// stay derived).
 	state.P = r.Body.NextTreeRoot
-	state.Seq = (state.Seq/uint64(params.TreeThreshold)+1)*uint64(params.TreeThreshold)
+	state.Seq = (state.Seq/uint64(params.ClaimSize)+1)*uint64(params.ClaimSize)
+	state.Pending = nil
 	val, err := marshalAccount(state)
 	if err != nil {
 		return err

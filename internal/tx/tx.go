@@ -25,29 +25,32 @@ import (
 	"sealstore/proto/sealstore"
 )
 
-// Transfer, Payment, SignPaymentTx, RotateTreeBody and RotateTreeTx are the
-// generated protobuf messages.
+// Transfer, Payment, SignPaymentTx, RotateTreeBody, RotateTreeTx and ClaimSeq
+// are the generated protobuf messages.
 type (
 	Transfer        = sealstore.Transfer
 	Payment         = sealstore.Payment
 	SignPaymentTx   = sealstore.SignPaymentTx
 	RotateTreeBody  = sealstore.RotateTreeBody
 	RotateTreeTx    = sealstore.RotateTreeTx
+	ClaimSeq        = sealstore.ClaimSeq
 )
 
 // Parse decodes a raw transaction (the Tx envelope) into the concrete payload.
-func Parse(raw []byte) (*SignPaymentTx, *RotateTreeTx, error) {
+func Parse(raw []byte) (*SignPaymentTx, *RotateTreeTx, *ClaimSeq, error) {
 	var env sealstore.Tx
 	if err := proto.Unmarshal(raw, &env); err != nil {
-		return nil, nil, fmt.Errorf("tx: malformed transaction: %w", err)
+		return nil, nil, nil, fmt.Errorf("tx: malformed transaction: %w", err)
 	}
 	switch p := env.GetPayload().(type) {
 	case *sealstore.Tx_SignPayment:
-		return p.SignPayment, nil, nil
+		return p.SignPayment, nil, nil, nil
 	case *sealstore.Tx_RotateTree:
-		return nil, p.RotateTree, nil
+		return nil, p.RotateTree, nil, nil
+	case *sealstore.Tx_ClaimSeq:
+		return nil, nil, p.ClaimSeq, nil
 	default:
-		return nil, nil, errors.New("tx: unknown or empty transaction")
+		return nil, nil, nil, errors.New("tx: unknown or empty transaction")
 	}
 }
 
@@ -59,6 +62,11 @@ func EncodeTx(m *SignPaymentTx) ([]byte, error) {
 // EncodeRotateTree wraps the payload in the Tx envelope and marshals it.
 func EncodeRotateTree(m *RotateTreeTx) ([]byte, error) {
 	return proto.Marshal(&sealstore.Tx{Payload: &sealstore.Tx_RotateTree{RotateTree: m}})
+}
+
+// EncodeClaimSeq wraps the payload in the Tx envelope and marshals it.
+func EncodeClaimSeq(m *ClaimSeq) ([]byte, error) {
+	return proto.Marshal(&sealstore.Tx{Payload: &sealstore.Tx_ClaimSeq{ClaimSeq: m}})
 }
 
 // PayHash is the hash of the canonical payment body. The canonical body is the
@@ -101,6 +109,25 @@ func RotateDigest(b *RotateTreeBody) [32]byte {
 		panic(fmt.Sprintf("tx: marshal rotate body: %v", err))
 	}
 	return sha256.Sum256(body)
+}
+
+// ClaimDigest is the message a ClaimSeq signature signs: the account, the
+// sequence being reserved, and the commitment to the settle message. Binding
+// all three lets a single claim authorise exactly one settle for exactly one
+// account, so a claimed sequence cannot be redirected to a different message.
+// The claim uses a relaxed (claim-region) WOTS key, but it is still
+// authenticated: only the seed holder can produce it, so an attacker cannot
+// forge claims to spam or DoS the account.
+func ClaimDigest(from []byte, seq uint64, commitment []byte) [32]byte {
+	buf := make([]byte, 0, len(from)+8+len(commitment))
+	buf = append(buf, from...)
+	var sb [8]byte
+	for i := 0; i < 8; i++ {
+		sb[i] = byte(seq>>(8*i))
+	}
+	buf = append(buf, sb[:]...)
+	buf = append(buf, commitment...)
+	return sha256.Sum256(buf)
 }
 
 // hashLen is the length of a sha256 digest, the fixed-size payload of a commit.

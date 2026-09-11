@@ -8,12 +8,12 @@
 //	cli health                # one-shot command
 //	cli history
 //
-// WOTS+ payment scheme:
+// WOTS+ payment scheme (two-phase claim-then-settle):
 //
 //	cli wallet [seed|-]                                 # create a wallet
 //	cli wallets                                         # list wallets
 //	cli transfer <from-address> <to-address> <amount> <fee>
-//	                                                    # a single WOTS+-signed payment
+//	                                                    # a WOTS+-signed payment
 //	cli rotate <address>                                # emergency tree rotation
 //	cli account <address>                               # inspect an account
 package main
@@ -27,7 +27,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -308,12 +307,22 @@ func (c *Cli) Wallets() error {
 	return nil
 }
 
-// Transfer signs and submits a single WOTS+-signed payment from the wallet at
-// `fromAddr`. It derives the key at the account's current leaf (whose WOTS+
-// root is committed to by the stored tree root P), signs the payment body, and
-// carries the Merkle auth path proving that leaf belongs to the tree. When the
-// current tree's payment slots are exhausted it also carries the next tree
-// root to rotate to.
+// Transfer signs and submits a WOTS+-signed payment from the wallet at
+// `fromAddr` using a two-phase claim-then-settle protocol.
+//
+// Phase 1 (claim): it reserves the account's current sequence by signing a
+// ClaimSeq with the claim-region WOTS key, carrying a commitment to the payment
+// body (and next tree root). This is a "relaxed" message: the chain grants the
+// sequence to exactly one claim, so concurrent senders sharing the seed cannot
+// both use it.
+//
+// Phase 2 (settle): it derives the transaction-region WOTS key for that
+// sequence, signs the payment body, and submits it. The chain accepts it only
+// for the sequence that was claimed and whose commitment matches, so the
+// critical transaction WOTS key is used exactly once.
+//
+// When the current tree's transaction slots are exhausted it also carries the
+// next tree root to rotate to.
 func (c *Cli) Transfer(fromAddr, toAddr, amountStr, feeStr string) error {
 	w, err := loadWallet(fromAddr)
 	if err != nil {
@@ -334,46 +343,83 @@ func (c *Cli) Transfer(fromAddr, toAddr, amountStr, feeStr string) error {
 	if err != nil {
 		return err
 	}
+	params := tx.DefaultParams()
+	seq := a.Seq
 	body := &tx.Payment{
 		From:      []byte(w.address()),
-		Seq:       a.Seq + 1,
+		Seq:       seq,
 		Transfers: []*tx.Transfer{{To: []byte(toAddr), Amount: amount}},
 		Fee:       fee,
 	}
-	params := tx.DefaultParams()
-	tree := a.Seq / uint64(params.TreeThreshold)
-	leaf := int(a.Seq % uint64(params.TreeThreshold))
-	keyIndex := tree*uint64(params.TreeSize) + uint64(leaf)
 
-	// At the last payment slot the tx must carry the next tree root; below it
-	// the rotation target is empty.
+	// At the last transaction slot the tx must carry the next tree root; below
+	// it the rotation target is empty.
 	var nextTreeRoot []byte
-	if leaf == params.TreeThreshold-1 {
-		next := params.WOTSTreeRoot([]byte(w.Seed), tree+1)
+	if params.AtRotationBound(seq) {
+		next := params.WOTSTreeRoot([]byte(w.Seed), params.TreeOf(seq)+1)
 		nextTreeRoot = next[:]
 	}
-	msg := &tx.SignPaymentTx{
-		Body:         body,
-		Sig:          params.WOTSSign([]byte(w.Seed), keyIndex, tx.SignDigest(body, nextTreeRoot)),
-		AuthPath:     authPathBytes(params.WOTSTreeAuthPath([]byte(w.Seed), tree, leaf)),
-		NextTreeRoot: nextTreeRoot,
-	}
-	raw, err := tx.EncodeTx(msg)
-	if err != nil {
-		return fmt.Errorf("transfer: marshal: %w", err)
-	}
-	if err := c.broadcast(types.Tx(raw)); err != nil {
+	if err := c.claimAndSettle(w, seq,
+		tx.SignDigest(body, nextTreeRoot),
+		func(sig []byte, authPath [][]byte) ([]byte, error) {
+			return tx.EncodeTx(&tx.SignPaymentTx{
+				Body:         body,
+				Sig:          sig,
+				AuthPath:     authPath,
+				NextTreeRoot: nextTreeRoot,
+			})
+		},
+		params.TxKeyIndex(seq), params.TxLeaf(seq)); err != nil {
 		return fmt.Errorf("transfer: %w", err)
 	}
-	fmt.Printf("payment sent: %d to %s (seq=%d, fee=%d)\n", amount, toAddr, body.Seq, fee)
+	fmt.Printf("payment sent: %d to %s (seq=%d, fee=%d)\n", amount, toAddr, seq, fee)
 	return nil
 }
 
-// Rotate submits an emergency tree rotation for the wallet at `fromAddr`. It
-// moves no funds: the wallet picks a random unused reserve leaf of the current
-// tree and signs the rotation with it, carrying the next tree root. On success
-// the account's auth hash becomes the new tree root and the old tree (whose
-// leaves may be compromised) is discarded.
+// claimAndSettle runs the two-phase send: first it reserves `seq` by signing a
+// ClaimSeq (claim region) with `commitment`, then signs the settle message with
+// the transaction-region key at `txKeyIndex`/`txLeaf` and submits it. Both
+// phases go through the chain, so the granted sequence is committed before the
+// settle is signed.
+func (c *Cli) claimAndSettle(w *wallet, seq uint64, commitment [32]byte,
+	settle func(sig []byte, authPath [][]byte) ([]byte, error),
+	txKeyIndex uint64, txLeaf int) error {
+	params := tx.DefaultParams()
+	from := []byte(w.address())
+
+	// Phase 1: claim the sequence.
+	claimDigest := tx.ClaimDigest(from, seq, commitment[:])
+	claim := &tx.ClaimSeq{
+		From:       from,
+		Seq:        seq,
+		Commitment: commitment[:],
+		Sig:        params.WOTSSign([]byte(w.Seed), params.ClaimKeyIndex(seq), claimDigest),
+		AuthPath:   authPathBytes(params.WOTSTreeAuthPath([]byte(w.Seed), params.TreeOf(seq), params.ClaimLeaf(seq))),
+	}
+	claimRaw, err := tx.EncodeClaimSeq(claim)
+	if err != nil {
+		return fmt.Errorf("claim: marshal: %w", err)
+	}
+	if err := c.broadcast(types.Tx(claimRaw)); err != nil {
+		return fmt.Errorf("claim: %w", err)
+	}
+
+	// Phase 2: settle the claimed sequence with the transaction-region key.
+	sig := params.WOTSSign([]byte(w.Seed), txKeyIndex, commitment)
+	authPath := authPathBytes(params.WOTSTreeAuthPath([]byte(w.Seed), params.TreeOf(seq), txLeaf))
+	raw, err := settle(sig, authPath)
+	if err != nil {
+		return err
+	}
+	return c.broadcast(types.Tx(raw))
+}
+
+// Rotate submits an emergency tree rotation for the wallet at `fromAddr` using
+// the same two-phase claim-then-settle protocol as a payment. It moves no
+// funds: it reserves the account's sequence with a claim, then signs the
+// rotation with the transaction-region WOTS key for that sequence, carrying the
+// next tree root. On success the account's auth hash becomes the new tree root
+// and the old tree (whose leaves may be compromised) is discarded.
 func (c *Cli) Rotate(fromAddr string) error {
 	w, err := loadWallet(fromAddr)
 	if err != nil {
@@ -384,44 +430,28 @@ func (c *Cli) Rotate(fromAddr string) error {
 		return err
 	}
 	params := tx.DefaultParams()
-	tree := a.Seq / uint64(params.TreeThreshold)
+	seq := a.Seq
 
-	leaf, err := randomReserveLeaf(params)
-	if err != nil {
-		return fmt.Errorf("rotate: picking reserve leaf: %w", err)
-	}
-	keyIndex := tree*uint64(params.TreeSize) + uint64(leaf)
-	next := params.WOTSTreeRoot([]byte(w.Seed), tree+1)
+	next := params.WOTSTreeRoot([]byte(w.Seed), params.TreeOf(seq)+1)
 	body := &tx.RotateTreeBody{
 		From:         []byte(w.address()),
-		Leaf:         uint64(leaf),
+		Seq:          seq,
 		NextTreeRoot: next[:],
 	}
-	msg := &tx.RotateTreeTx{
-		Body:     body,
-		Sig:      params.WOTSSign([]byte(w.Seed), keyIndex, tx.RotateDigest(body)),
-		AuthPath: authPathBytes(params.WOTSTreeAuthPath([]byte(w.Seed), tree, leaf)),
-	}
-	raw, err := tx.EncodeRotateTree(msg)
-	if err != nil {
-		return fmt.Errorf("rotate: marshal: %w", err)
-	}
-	if err := c.broadcast(types.Tx(raw)); err != nil {
+	if err := c.claimAndSettle(w, seq,
+		tx.RotateDigest(body),
+		func(sig []byte, authPath [][]byte) ([]byte, error) {
+			return tx.EncodeRotateTree(&tx.RotateTreeTx{
+				Body:     body,
+				Sig:      sig,
+				AuthPath: authPath,
+			})
+		},
+		params.TxKeyIndex(seq), params.TxLeaf(seq)); err != nil {
 		return fmt.Errorf("rotate: %w", err)
 	}
-	fmt.Printf("tree rotated for %s (leaf=%d, now in tree %d)\n", w.address(), leaf, tree+1)
+	fmt.Printf("tree rotated for %s (seq=%d, now in tree %d)\n", w.address(), seq, params.TreeOf(seq)+1)
 	return nil
-}
-
-// randomReserveLeaf picks a uniformly random leaf in the emergency reserve
-// [TreeThreshold, TreeSize), which payments never touch.
-func randomReserveLeaf(params tx.Params) (int, error) {
-	n := big.NewInt(int64(params.TreeSize - params.TreeThreshold))
-	r, err := rand.Int(rand.Reader, n)
-	if err != nil {
-		return 0, err
-	}
-	return params.TreeThreshold + int(r.Int64()), nil
 }
 
 // authPathBytes converts a fixed-size Merkle auth path into the wire form.
@@ -441,8 +471,8 @@ func (c *Cli) Account(addr string) error {
 		return err
 	}
 	params := tx.DefaultParams()
-	tree := a.Seq / uint64(params.TreeThreshold)
-	leaf := a.Seq % uint64(params.TreeThreshold)
+	tree := a.Seq / uint64(params.ClaimSize)
+	leaf := a.Seq % uint64(params.ClaimSize)
 	fmt.Printf("account %s: balance=%d seq=%d tree=%d leaf=%d P=%s\n", addr, a.Balance, a.Seq, tree, leaf, hex.EncodeToString(a.P))
 	return nil
 }
@@ -617,7 +647,7 @@ func printHelp() {
 	fmt.Println("                        print its address (64 hex chars)")
 	fmt.Println("  wallets               list local wallets")
 	fmt.Println("  transfer <from-address> <to-address> <amount> <fee>")
-	fmt.Println("                        send a single WOTS+-signed payment")
+	fmt.Println("                        send a WOTS+-signed payment (claim + settle)")
 	fmt.Println("  rotate <address>      emergency tree rotation (no funds moved)")
 	fmt.Println("  account <address>     show balance, seq, tree/leaf and the current tree root P")
 	fmt.Println("  health                check the node RPC is responsive")

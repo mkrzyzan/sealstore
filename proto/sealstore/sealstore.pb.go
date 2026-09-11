@@ -146,13 +146,107 @@ func (x *Payment) GetFee() uint64 {
 	return 0
 }
 
+// ClaimSeq reserves the next WOTS+ index for a follow-up critical message
+// (SignPaymentTx or RotateTreeTx). It is the first half of a two-phase send.
+//
+// Claims are "relaxed": a collision or a forged claim is harmless because it
+// can at most reserve a sequence the rightful owner re-claims next — it moves
+// no funds. Claims are nevertheless authenticated by a WOTS+ key in the claim
+// region [0, ClaimRegion) of the tree, so an attacker (who does not hold the
+// wallet seed) cannot forge them and thus cannot spam or DoS the account.
+//
+// `seq` is the sequence being reserved, `commitment` binds the exact settle
+// message that may use it (the payment/rotation digest), so a claimed index
+// cannot later be redirected to a different message. `sig` is made by the key
+// at claim leaf `seq % ClaimRegion`; `auth_path` proves that leaf's WOTS+
+// root is committed to by the stored tree root.
+type ClaimSeq struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	From          []byte                 `protobuf:"bytes,1,opt,name=from,proto3" json:"from,omitempty"`
+	Seq           uint64                 `protobuf:"varint,2,opt,name=seq,proto3" json:"seq,omitempty"`              // the sequence being reserved (= the account's Seq)
+	Commitment    []byte                 `protobuf:"bytes,3,opt,name=commitment,proto3" json:"commitment,omitempty"` // digest of the settle message to be signed
+	Sig           []byte                 `protobuf:"bytes,4,opt,name=sig,proto3" json:"sig,omitempty"`
+	AuthPath      [][]byte               `protobuf:"bytes,5,rep,name=auth_path,json=authPath,proto3" json:"auth_path,omitempty"` // Merkle authentication path, bottom-up
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ClaimSeq) Reset() {
+	*x = ClaimSeq{}
+	mi := &file_proto_sealstore_sealstore_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ClaimSeq) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ClaimSeq) ProtoMessage() {}
+
+func (x *ClaimSeq) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_sealstore_sealstore_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ClaimSeq.ProtoReflect.Descriptor instead.
+func (*ClaimSeq) Descriptor() ([]byte, []int) {
+	return file_proto_sealstore_sealstore_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *ClaimSeq) GetFrom() []byte {
+	if x != nil {
+		return x.From
+	}
+	return nil
+}
+
+func (x *ClaimSeq) GetSeq() uint64 {
+	if x != nil {
+		return x.Seq
+	}
+	return 0
+}
+
+func (x *ClaimSeq) GetCommitment() []byte {
+	if x != nil {
+		return x.Commitment
+	}
+	return nil
+}
+
+func (x *ClaimSeq) GetSig() []byte {
+	if x != nil {
+		return x.Sig
+	}
+	return nil
+}
+
+func (x *ClaimSeq) GetAuthPath() [][]byte {
+	if x != nil {
+		return x.AuthPath
+	}
+	return nil
+}
+
 // SignPaymentTx authorises a payment with a WOTS+ signature over the payment
-// body. The account's stored auth hash is the Merkle root of a tree of WOTS+
-// keys; `sig` is made by the key at leaf `seq % TreeThreshold` of the current
-// tree, and `auth_path` proves that leaf's WOTS+ root is committed to by the
-// stored root. When the current tree's payment slots are exhausted
-// (seq % TreeThreshold == TreeThreshold-1) `next_tree_root` must carry the
-// root of the next tree to rotate to; otherwise it must be empty.
+// body, settling a previously-claimed sequence. The account's stored auth hash
+// is the Merkle root of a tree of WOTS+ keys; `sig` is made by the key at the
+// transaction leaf `ClaimRegion + (seq % ClaimRegion)` of the current tree,
+// and `auth_path` proves that leaf's WOTS+ root is committed to by the stored
+// root. It is a "critical" message: its WOTS+ key must never be reused, and
+// the chain only accepts it for a sequence that was first claimed.
+//
+// When the current tree's transaction slots are exhausted
+// (seq % ClaimRegion == ClaimRegion-1) `next_tree_root` must carry the root of
+// the next tree to rotate to; otherwise it must be empty.
 type SignPaymentTx struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Body          *Payment               `protobuf:"bytes,1,opt,name=body,proto3" json:"body,omitempty"`
@@ -165,7 +259,7 @@ type SignPaymentTx struct {
 
 func (x *SignPaymentTx) Reset() {
 	*x = SignPaymentTx{}
-	mi := &file_proto_sealstore_sealstore_proto_msgTypes[2]
+	mi := &file_proto_sealstore_sealstore_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -177,7 +271,7 @@ func (x *SignPaymentTx) String() string {
 func (*SignPaymentTx) ProtoMessage() {}
 
 func (x *SignPaymentTx) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_sealstore_sealstore_proto_msgTypes[2]
+	mi := &file_proto_sealstore_sealstore_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -190,7 +284,7 @@ func (x *SignPaymentTx) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SignPaymentTx.ProtoReflect.Descriptor instead.
 func (*SignPaymentTx) Descriptor() ([]byte, []int) {
-	return file_proto_sealstore_sealstore_proto_rawDescGZIP(), []int{2}
+	return file_proto_sealstore_sealstore_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *SignPaymentTx) GetBody() *Payment {
@@ -222,12 +316,12 @@ func (x *SignPaymentTx) GetNextTreeRoot() []byte {
 }
 
 // RotateTreeBody is the body of an emergency tree rotation: the account, the
-// reserve leaf used to authorise it, and the root of the tree to rotate to.
-// Its canonical encoding is what the WOTS+ signature binds.
+// sequence it settles, and the root of the tree to rotate to. Its canonical
+// encoding is what the WOTS+ signature binds.
 type RotateTreeBody struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	From          []byte                 `protobuf:"bytes,1,opt,name=from,proto3" json:"from,omitempty"`
-	Leaf          uint64                 `protobuf:"varint,2,opt,name=leaf,proto3" json:"leaf,omitempty"`                                      // a reserve leaf in [TreeThreshold, TreeSize)
+	Seq           uint64                 `protobuf:"varint,2,opt,name=seq,proto3" json:"seq,omitempty"`                                        // the claimed sequence being settled
 	NextTreeRoot  []byte                 `protobuf:"bytes,3,opt,name=next_tree_root,json=nextTreeRoot,proto3" json:"next_tree_root,omitempty"` // the new tree root (32 raw bytes)
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -235,7 +329,7 @@ type RotateTreeBody struct {
 
 func (x *RotateTreeBody) Reset() {
 	*x = RotateTreeBody{}
-	mi := &file_proto_sealstore_sealstore_proto_msgTypes[3]
+	mi := &file_proto_sealstore_sealstore_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -247,7 +341,7 @@ func (x *RotateTreeBody) String() string {
 func (*RotateTreeBody) ProtoMessage() {}
 
 func (x *RotateTreeBody) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_sealstore_sealstore_proto_msgTypes[3]
+	mi := &file_proto_sealstore_sealstore_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -260,7 +354,7 @@ func (x *RotateTreeBody) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RotateTreeBody.ProtoReflect.Descriptor instead.
 func (*RotateTreeBody) Descriptor() ([]byte, []int) {
-	return file_proto_sealstore_sealstore_proto_rawDescGZIP(), []int{3}
+	return file_proto_sealstore_sealstore_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *RotateTreeBody) GetFrom() []byte {
@@ -270,9 +364,9 @@ func (x *RotateTreeBody) GetFrom() []byte {
 	return nil
 }
 
-func (x *RotateTreeBody) GetLeaf() uint64 {
+func (x *RotateTreeBody) GetSeq() uint64 {
 	if x != nil {
-		return x.Leaf
+		return x.Seq
 	}
 	return 0
 }
@@ -285,11 +379,11 @@ func (x *RotateTreeBody) GetNextTreeRoot() []byte {
 }
 
 // RotateTreeTx rotates an account to a fresh WOTS+ tree without moving any
-// funds. It is the emergency switch for a compromised tree: it is signed by
-// any unused reserve leaf of the current tree (which payments never touch),
-// so an attacker who has learned some spent payment leaves still cannot forge
-// a rotation. On success the account's auth hash becomes next_tree_root and
-// the spent tree is discarded.
+// funds. Like a payment it is a "critical" message: it settles a previously
+// claimed sequence and is signed by the transaction-region key for that
+// sequence, so its WOTS+ key is used exactly once. On success the account's
+// auth hash becomes next_tree_root and seq jumps to the start of the next
+// tree, discarding the old tree.
 type RotateTreeTx struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Body          *RotateTreeBody        `protobuf:"bytes,1,opt,name=body,proto3" json:"body,omitempty"`
@@ -301,7 +395,7 @@ type RotateTreeTx struct {
 
 func (x *RotateTreeTx) Reset() {
 	*x = RotateTreeTx{}
-	mi := &file_proto_sealstore_sealstore_proto_msgTypes[4]
+	mi := &file_proto_sealstore_sealstore_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -313,7 +407,7 @@ func (x *RotateTreeTx) String() string {
 func (*RotateTreeTx) ProtoMessage() {}
 
 func (x *RotateTreeTx) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_sealstore_sealstore_proto_msgTypes[4]
+	mi := &file_proto_sealstore_sealstore_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -326,7 +420,7 @@ func (x *RotateTreeTx) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RotateTreeTx.ProtoReflect.Descriptor instead.
 func (*RotateTreeTx) Descriptor() ([]byte, []int) {
-	return file_proto_sealstore_sealstore_proto_rawDescGZIP(), []int{4}
+	return file_proto_sealstore_sealstore_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *RotateTreeTx) GetBody() *RotateTreeBody {
@@ -350,20 +444,76 @@ func (x *RotateTreeTx) GetAuthPath() [][]byte {
 	return nil
 }
 
+// Reservation is an outstanding claim on a sequence, stored in AccountState
+// between the claim and its settle. While present, no other claim or settle
+// may use that sequence.
+type Reservation struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Seq           uint64                 `protobuf:"varint,1,opt,name=seq,proto3" json:"seq,omitempty"`              // the reserved sequence
+	Commitment    []byte                 `protobuf:"bytes,2,opt,name=commitment,proto3" json:"commitment,omitempty"` // the settle digest bound to the reservation
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Reservation) Reset() {
+	*x = Reservation{}
+	mi := &file_proto_sealstore_sealstore_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Reservation) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Reservation) ProtoMessage() {}
+
+func (x *Reservation) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_sealstore_sealstore_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Reservation.ProtoReflect.Descriptor instead.
+func (*Reservation) Descriptor() ([]byte, []int) {
+	return file_proto_sealstore_sealstore_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *Reservation) GetSeq() uint64 {
+	if x != nil {
+		return x.Seq
+	}
+	return 0
+}
+
+func (x *Reservation) GetCommitment() []byte {
+	if x != nil {
+		return x.Commitment
+	}
+	return nil
+}
+
 // AccountState is the mutable on-chain state of one account, stored as the
 // protobuf DB payload under the account key.
 type AccountState struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Balance       uint64                 `protobuf:"varint,1,opt,name=balance,proto3" json:"balance,omitempty"`
-	Seq           uint64                 `protobuf:"varint,2,opt,name=seq,proto3" json:"seq,omitempty"` // monotonically increasing; anti-replay and ordering
-	P             []byte                 `protobuf:"bytes,3,opt,name=p,proto3" json:"p,omitempty"`      // the current WOTS+ tree root (32 raw bytes)
+	Seq           uint64                 `protobuf:"varint,2,opt,name=seq,proto3" json:"seq,omitempty"`        // monotonically increasing; anti-replay and ordering
+	P             []byte                 `protobuf:"bytes,3,opt,name=p,proto3" json:"p,omitempty"`             // the current WOTS+ tree root (32 raw bytes)
+	Pending       *Reservation           `protobuf:"bytes,4,opt,name=pending,proto3" json:"pending,omitempty"` // outstanding claim, nil when none
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *AccountState) Reset() {
 	*x = AccountState{}
-	mi := &file_proto_sealstore_sealstore_proto_msgTypes[5]
+	mi := &file_proto_sealstore_sealstore_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -375,7 +525,7 @@ func (x *AccountState) String() string {
 func (*AccountState) ProtoMessage() {}
 
 func (x *AccountState) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_sealstore_sealstore_proto_msgTypes[5]
+	mi := &file_proto_sealstore_sealstore_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -388,7 +538,7 @@ func (x *AccountState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AccountState.ProtoReflect.Descriptor instead.
 func (*AccountState) Descriptor() ([]byte, []int) {
-	return file_proto_sealstore_sealstore_proto_rawDescGZIP(), []int{5}
+	return file_proto_sealstore_sealstore_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *AccountState) GetBalance() uint64 {
@@ -412,6 +562,13 @@ func (x *AccountState) GetP() []byte {
 	return nil
 }
 
+func (x *AccountState) GetPending() *Reservation {
+	if x != nil {
+		return x.Pending
+	}
+	return nil
+}
+
 // Tx is the wire envelope for every transaction. Its oneof is the only way
 // payload bytes are interpreted, replacing the former hand-rolled type tag.
 type Tx struct {
@@ -420,6 +577,7 @@ type Tx struct {
 	//
 	//	*Tx_SignPayment
 	//	*Tx_RotateTree
+	//	*Tx_ClaimSeq
 	Payload       isTx_Payload `protobuf_oneof:"payload"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -427,7 +585,7 @@ type Tx struct {
 
 func (x *Tx) Reset() {
 	*x = Tx{}
-	mi := &file_proto_sealstore_sealstore_proto_msgTypes[6]
+	mi := &file_proto_sealstore_sealstore_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -439,7 +597,7 @@ func (x *Tx) String() string {
 func (*Tx) ProtoMessage() {}
 
 func (x *Tx) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_sealstore_sealstore_proto_msgTypes[6]
+	mi := &file_proto_sealstore_sealstore_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -452,7 +610,7 @@ func (x *Tx) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Tx.ProtoReflect.Descriptor instead.
 func (*Tx) Descriptor() ([]byte, []int) {
-	return file_proto_sealstore_sealstore_proto_rawDescGZIP(), []int{6}
+	return file_proto_sealstore_sealstore_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *Tx) GetPayload() isTx_Payload {
@@ -480,6 +638,15 @@ func (x *Tx) GetRotateTree() *RotateTreeTx {
 	return nil
 }
 
+func (x *Tx) GetClaimSeq() *ClaimSeq {
+	if x != nil {
+		if x, ok := x.Payload.(*Tx_ClaimSeq); ok {
+			return x.ClaimSeq
+		}
+	}
+	return nil
+}
+
 type isTx_Payload interface {
 	isTx_Payload()
 }
@@ -492,9 +659,15 @@ type Tx_RotateTree struct {
 	RotateTree *RotateTreeTx `protobuf:"bytes,2,opt,name=rotate_tree,json=rotateTree,proto3,oneof"`
 }
 
+type Tx_ClaimSeq struct {
+	ClaimSeq *ClaimSeq `protobuf:"bytes,3,opt,name=claim_seq,json=claimSeq,proto3,oneof"`
+}
+
 func (*Tx_SignPayment) isTx_Payload() {}
 
 func (*Tx_RotateTree) isTx_Payload() {}
+
+func (*Tx_ClaimSeq) isTx_Payload() {}
 
 var File_proto_sealstore_sealstore_proto protoreflect.FileDescriptor
 
@@ -508,28 +681,43 @@ const file_proto_sealstore_sealstore_proto_rawDesc = "" +
 	"\x04from\x18\x01 \x01(\fR\x04from\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x04R\x03seq\x121\n" +
 	"\ttransfers\x18\x03 \x03(\v2\x13.sealstore.TransferR\ttransfers\x12\x10\n" +
-	"\x03fee\x18\x04 \x01(\x04R\x03fee\"\x8c\x01\n" +
+	"\x03fee\x18\x04 \x01(\x04R\x03fee\"\x7f\n" +
+	"\bClaimSeq\x12\x12\n" +
+	"\x04from\x18\x01 \x01(\fR\x04from\x12\x10\n" +
+	"\x03seq\x18\x02 \x01(\x04R\x03seq\x12\x1e\n" +
+	"\n" +
+	"commitment\x18\x03 \x01(\fR\n" +
+	"commitment\x12\x10\n" +
+	"\x03sig\x18\x04 \x01(\fR\x03sig\x12\x1b\n" +
+	"\tauth_path\x18\x05 \x03(\fR\bauthPath\"\x8c\x01\n" +
 	"\rSignPaymentTx\x12&\n" +
 	"\x04body\x18\x01 \x01(\v2\x12.sealstore.PaymentR\x04body\x12\x10\n" +
 	"\x03sig\x18\x02 \x01(\fR\x03sig\x12\x1b\n" +
 	"\tauth_path\x18\x03 \x03(\fR\bauthPath\x12$\n" +
-	"\x0enext_tree_root\x18\x04 \x01(\fR\fnextTreeRoot\"^\n" +
+	"\x0enext_tree_root\x18\x04 \x01(\fR\fnextTreeRoot\"\\\n" +
 	"\x0eRotateTreeBody\x12\x12\n" +
-	"\x04from\x18\x01 \x01(\fR\x04from\x12\x12\n" +
-	"\x04leaf\x18\x02 \x01(\x04R\x04leaf\x12$\n" +
+	"\x04from\x18\x01 \x01(\fR\x04from\x12\x10\n" +
+	"\x03seq\x18\x02 \x01(\x04R\x03seq\x12$\n" +
 	"\x0enext_tree_root\x18\x03 \x01(\fR\fnextTreeRoot\"l\n" +
 	"\fRotateTreeTx\x12-\n" +
 	"\x04body\x18\x01 \x01(\v2\x19.sealstore.RotateTreeBodyR\x04body\x12\x10\n" +
 	"\x03sig\x18\x02 \x01(\fR\x03sig\x12\x1b\n" +
-	"\tauth_path\x18\x03 \x03(\fR\bauthPath\"H\n" +
+	"\tauth_path\x18\x03 \x03(\fR\bauthPath\"?\n" +
+	"\vReservation\x12\x10\n" +
+	"\x03seq\x18\x01 \x01(\x04R\x03seq\x12\x1e\n" +
+	"\n" +
+	"commitment\x18\x02 \x01(\fR\n" +
+	"commitment\"z\n" +
 	"\fAccountState\x12\x18\n" +
 	"\abalance\x18\x01 \x01(\x04R\abalance\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x04R\x03seq\x12\f\n" +
-	"\x01p\x18\x03 \x01(\fR\x01p\"\x8a\x01\n" +
+	"\x01p\x18\x03 \x01(\fR\x01p\x120\n" +
+	"\apending\x18\x04 \x01(\v2\x16.sealstore.ReservationR\apending\"\xbe\x01\n" +
 	"\x02Tx\x12=\n" +
 	"\fsign_payment\x18\x01 \x01(\v2\x18.sealstore.SignPaymentTxH\x00R\vsignPayment\x12:\n" +
 	"\vrotate_tree\x18\x02 \x01(\v2\x17.sealstore.RotateTreeTxH\x00R\n" +
-	"rotateTreeB\t\n" +
+	"rotateTree\x122\n" +
+	"\tclaim_seq\x18\x03 \x01(\v2\x13.sealstore.ClaimSeqH\x00R\bclaimSeqB\t\n" +
 	"\apayloadB\x1bZ\x19sealstore/proto/sealstoreb\x06proto3"
 
 var (
@@ -544,27 +732,31 @@ func file_proto_sealstore_sealstore_proto_rawDescGZIP() []byte {
 	return file_proto_sealstore_sealstore_proto_rawDescData
 }
 
-var file_proto_sealstore_sealstore_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_proto_sealstore_sealstore_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_proto_sealstore_sealstore_proto_goTypes = []any{
 	(*Transfer)(nil),       // 0: sealstore.Transfer
 	(*Payment)(nil),        // 1: sealstore.Payment
-	(*SignPaymentTx)(nil),  // 2: sealstore.SignPaymentTx
-	(*RotateTreeBody)(nil), // 3: sealstore.RotateTreeBody
-	(*RotateTreeTx)(nil),   // 4: sealstore.RotateTreeTx
-	(*AccountState)(nil),   // 5: sealstore.AccountState
-	(*Tx)(nil),             // 6: sealstore.Tx
+	(*ClaimSeq)(nil),       // 2: sealstore.ClaimSeq
+	(*SignPaymentTx)(nil),  // 3: sealstore.SignPaymentTx
+	(*RotateTreeBody)(nil), // 4: sealstore.RotateTreeBody
+	(*RotateTreeTx)(nil),   // 5: sealstore.RotateTreeTx
+	(*Reservation)(nil),    // 6: sealstore.Reservation
+	(*AccountState)(nil),   // 7: sealstore.AccountState
+	(*Tx)(nil),             // 8: sealstore.Tx
 }
 var file_proto_sealstore_sealstore_proto_depIdxs = []int32{
 	0, // 0: sealstore.Payment.transfers:type_name -> sealstore.Transfer
 	1, // 1: sealstore.SignPaymentTx.body:type_name -> sealstore.Payment
-	3, // 2: sealstore.RotateTreeTx.body:type_name -> sealstore.RotateTreeBody
-	2, // 3: sealstore.Tx.sign_payment:type_name -> sealstore.SignPaymentTx
-	4, // 4: sealstore.Tx.rotate_tree:type_name -> sealstore.RotateTreeTx
-	5, // [5:5] is the sub-list for method output_type
-	5, // [5:5] is the sub-list for method input_type
-	5, // [5:5] is the sub-list for extension type_name
-	5, // [5:5] is the sub-list for extension extendee
-	0, // [0:5] is the sub-list for field type_name
+	4, // 2: sealstore.RotateTreeTx.body:type_name -> sealstore.RotateTreeBody
+	6, // 3: sealstore.AccountState.pending:type_name -> sealstore.Reservation
+	3, // 4: sealstore.Tx.sign_payment:type_name -> sealstore.SignPaymentTx
+	5, // 5: sealstore.Tx.rotate_tree:type_name -> sealstore.RotateTreeTx
+	2, // 6: sealstore.Tx.claim_seq:type_name -> sealstore.ClaimSeq
+	7, // [7:7] is the sub-list for method output_type
+	7, // [7:7] is the sub-list for method input_type
+	7, // [7:7] is the sub-list for extension type_name
+	7, // [7:7] is the sub-list for extension extendee
+	0, // [0:7] is the sub-list for field type_name
 }
 
 func init() { file_proto_sealstore_sealstore_proto_init() }
@@ -572,9 +764,10 @@ func file_proto_sealstore_sealstore_proto_init() {
 	if File_proto_sealstore_sealstore_proto != nil {
 		return
 	}
-	file_proto_sealstore_sealstore_proto_msgTypes[6].OneofWrappers = []any{
+	file_proto_sealstore_sealstore_proto_msgTypes[8].OneofWrappers = []any{
 		(*Tx_SignPayment)(nil),
 		(*Tx_RotateTree)(nil),
+		(*Tx_ClaimSeq)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -582,7 +775,7 @@ func file_proto_sealstore_sealstore_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_sealstore_sealstore_proto_rawDesc), len(file_proto_sealstore_sealstore_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   7,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

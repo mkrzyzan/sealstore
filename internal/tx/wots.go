@@ -48,19 +48,22 @@ type Params struct {
 	// (256). The tree root is the account's auth hash P; spending a leaf
 	// proves membership with a Merkle authentication path.
 	TreeSize int
-	// TreeThreshold is the number of leaves usable by payments, counted from
-	// leaf 0. Leaves [0, TreeThreshold) are the payment slots; leaves
-	// [TreeThreshold, TreeSize) are the emergency reserve, spendable only by
-	// a RotateTreeTx. When the current payment leaf reaches TreeThreshold-1
-	// the next payment must carry next_tree_root to rotate to a fresh tree.
-	TreeThreshold int
+	// ClaimSize is the number of leading leaves reserved for Claim messages,
+	// counted from leaf 0. Leaves [0, ClaimSize) are the relaxed claim region,
+	// used only to reserve the sequence for a follow-up critical message;
+	// leaves [ClaimSize, TreeSize) are the critical transaction region, used
+	// to sign payments and rotations. For a send at sequence s the claim key
+	// is at leaf s%ClaimSize and the settle key at ClaimSize+(s%TxSize), both
+	// in the tree s/ClaimSize, so claim and settle share the stored root P.
+	ClaimSize int
 }
 
 // DefaultParams returns the standard parameters: a sha256 digest split into
 // 8-bit chunks over 16-byte WOTS+ chains, giving 32 message chunks plus a
-// 2-chunk checksum, packed 256 per Merkle tree with an 80% payment threshold.
+// 2-chunk checksum, packed 256 per Merkle tree with a 128/128 claim/transaction
+// split.
 func DefaultParams() Params {
-	return Params{DigestLen: 32, HashLen: 16, ChunkBits: 8, TreeSize: 256, TreeThreshold: 204}
+	return Params{DigestLen: 32, HashLen: 16, ChunkBits: 8, TreeSize: 256, ClaimSize: 128}
 }
 
 // Base is the number of distinct chunk values (2^ChunkBits).
@@ -91,6 +94,37 @@ func (p Params) checksumChunks() int {
 // numChains is the total number of WOTS chains (message + checksum chunks).
 func (p Params) numChains() int { return p.messageChunks() + p.checksumChunks() }
 
+// TxSize is the number of leaves in the critical transaction region.
+func (p Params) TxSize() int { return p.TreeSize - p.ClaimSize }
+
+// ClaimLeaf returns the in-tree claim-region leaf for the send at sequence s.
+func (p Params) ClaimLeaf(s uint64) int { return int(s % uint64(p.ClaimSize)) }
+
+// TxLeaf returns the in-tree transaction-region leaf for the send at sequence
+// s. Claim and settle for one send share a tree, so they verify against the
+// same stored root P.
+func (p Params) TxLeaf(s uint64) int { return p.ClaimSize + int(s % uint64(p.TxSize())) }
+
+// TreeOf returns the Merkle tree index containing the send at sequence s.
+func (p Params) TreeOf(s uint64) uint64 { return s / uint64(p.ClaimSize) }
+
+// ClaimKeyIndex returns the global key index of the claim WOTS key for send s.
+func (p Params) ClaimKeyIndex(s uint64) uint64 {
+	return p.TreeOf(s)*uint64(p.TreeSize) + uint64(p.ClaimLeaf(s))
+}
+
+// TxKeyIndex returns the global key index of the transaction WOTS key for
+// send s.
+func (p Params) TxKeyIndex(s uint64) uint64 {
+	return p.TreeOf(s)*uint64(p.TreeSize) + uint64(p.TxLeaf(s))
+}
+
+// AtRotationBound reports whether send s is the last transaction leaf of its
+// tree, i.e. the settle must carry next_tree_root and P must rotate.
+func (p Params) AtRotationBound(s uint64) bool {
+	return p.ClaimLeaf(s) == p.ClaimSize-1
+}
+
 // SigLen is the length in bytes of a WOTS signature.
 func (p Params) SigLen() int { return p.numChains() * p.HashLen }
 
@@ -111,8 +145,8 @@ func (p Params) Validate() error {
 	if p.TreeSize <= 0 || p.TreeSize&(p.TreeSize-1) != 0 {
 		return errors.New("tx: WOTS tree size must be a positive power of two")
 	}
-	if p.TreeThreshold <= 0 || p.TreeThreshold > p.TreeSize {
-		return errors.New("tx: WOTS tree threshold must be in (0, tree size]")
+	if p.ClaimSize <= 0 || p.ClaimSize >= p.TreeSize {
+		return errors.New("tx: WOTS claim region must be in (0, tree size)")
 	}
 	return nil
 }

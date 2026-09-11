@@ -21,13 +21,39 @@ message Payment {
   uint64 fee = 4;
 }
 
+// ClaimSeq reserves the next WOTS+ index for a follow-up critical message
+// (SignPaymentTx or RotateTreeTx). It is the first half of a two-phase send.
+//
+// Claims are "relaxed": a collision or a forged claim is harmless because it
+// can at most reserve a sequence the rightful owner re-claims next — it moves
+// no funds. Claims are nevertheless authenticated by a WOTS+ key in the claim
+// region [0, ClaimRegion) of the tree, so an attacker (who does not hold the
+// wallet seed) cannot forge them and thus cannot spam or DoS the account.
+//
+// `seq` is the sequence being reserved, `commitment` binds the exact settle
+// message that may use it (the payment/rotation digest), so a claimed index
+// cannot later be redirected to a different message. `sig` is made by the key
+// at claim leaf `seq % ClaimRegion`; `auth_path` proves that leaf's WOTS+
+// root is committed to by the stored tree root.
+message ClaimSeq {
+  bytes from = 1;
+  uint64 seq = 2;        // the sequence being reserved (= the account's Seq)
+  bytes commitment = 3;  // digest of the settle message to be signed
+  bytes sig = 4;
+  repeated bytes auth_path = 5; // Merkle authentication path, bottom-up
+}
+
 // SignPaymentTx authorises a payment with a WOTS+ signature over the payment
-// body. The account's stored auth hash is the Merkle root of a tree of WOTS+
-// keys; `sig` is made by the key at leaf `seq % TreeThreshold` of the current
-// tree, and `auth_path` proves that leaf's WOTS+ root is committed to by the
-// stored root. When the current tree's payment slots are exhausted
-// (seq % TreeThreshold == TreeThreshold-1) `next_tree_root` must carry the
-// root of the next tree to rotate to; otherwise it must be empty.
+// body, settling a previously-claimed sequence. The account's stored auth hash
+// is the Merkle root of a tree of WOTS+ keys; `sig` is made by the key at the
+// transaction leaf `ClaimRegion + (seq % ClaimRegion)` of the current tree,
+// and `auth_path` proves that leaf's WOTS+ root is committed to by the stored
+// root. It is a "critical" message: its WOTS+ key must never be reused, and
+// the chain only accepts it for a sequence that was first claimed.
+//
+// When the current tree's transaction slots are exhausted
+// (seq % ClaimRegion == ClaimRegion-1) `next_tree_root` must carry the root of
+// the next tree to rotate to; otherwise it must be empty.
 message SignPaymentTx {
   Payment body = 1;
   bytes sig = 2;
@@ -36,32 +62,41 @@ message SignPaymentTx {
 }
 
 // RotateTreeBody is the body of an emergency tree rotation: the account, the
-// reserve leaf used to authorise it, and the root of the tree to rotate to.
-// Its canonical encoding is what the WOTS+ signature binds.
+// sequence it settles, and the root of the tree to rotate to. Its canonical
+// encoding is what the WOTS+ signature binds.
 message RotateTreeBody {
   bytes from = 1;
-  uint64 leaf = 2;          // a reserve leaf in [TreeThreshold, TreeSize)
+  uint64 seq = 2;          // the claimed sequence being settled
   bytes next_tree_root = 3; // the new tree root (32 raw bytes)
 }
 
 // RotateTreeTx rotates an account to a fresh WOTS+ tree without moving any
-// funds. It is the emergency switch for a compromised tree: it is signed by
-// any unused reserve leaf of the current tree (which payments never touch),
-// so an attacker who has learned some spent payment leaves still cannot forge
-// a rotation. On success the account's auth hash becomes next_tree_root and
-// the spent tree is discarded.
+// funds. Like a payment it is a "critical" message: it settles a previously
+// claimed sequence and is signed by the transaction-region key for that
+// sequence, so its WOTS+ key is used exactly once. On success the account's
+// auth hash becomes next_tree_root and seq jumps to the start of the next
+// tree, discarding the old tree.
 message RotateTreeTx {
   RotateTreeBody body = 1;
   bytes sig = 2;
   repeated bytes auth_path = 3; // Merkle authentication path, bottom-up
 }
 
+// Reservation is an outstanding claim on a sequence, stored in AccountState
+// between the claim and its settle. While present, no other claim or settle
+// may use that sequence.
+message Reservation {
+  uint64 seq = 1;        // the reserved sequence
+  bytes commitment = 2;  // the settle digest bound to the reservation
+}
+
 // AccountState is the mutable on-chain state of one account, stored as the
 // protobuf DB payload under the account key.
 message AccountState {
   uint64 balance = 1;
-  uint64 seq = 2; // monotonically increasing; anti-replay and ordering
-  bytes p = 3;    // the current WOTS+ tree root (32 raw bytes)
+  uint64 seq = 2;       // monotonically increasing; anti-replay and ordering
+  bytes p = 3;          // the current WOTS+ tree root (32 raw bytes)
+  Reservation pending = 4; // outstanding claim, nil when none
 }
 
 // Tx is the wire envelope for every transaction. Its oneof is the only way
@@ -70,5 +105,6 @@ message Tx {
   oneof payload {
     SignPaymentTx sign_payment = 1;
     RotateTreeTx rotate_tree = 2;
+    ClaimSeq claim_seq = 3;
   }
 }

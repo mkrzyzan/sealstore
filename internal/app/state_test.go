@@ -99,28 +99,55 @@ func initChain(t *testing.T, app *SealStoreApp, appState string) {
 	}
 }
 
-// signedTx builds a WOTS+-signed SignPaymentTx from the wallet `seed`: the body
-// sequence is `seq` and the signing key is the account's current leaf (index
-// seq-1), whose WOTS+ root the auth path proves belongs to the stored tree
-// root. At the rotation threshold (leaf == TreeThreshold-1) it carries the
-// next tree root.
-func signedTx(seed string, seq uint64, transfers []*tx.Transfer, fee uint64) []byte {
-	from := addrFor(seed)
-	body := &tx.Payment{From: []byte(from), Seq: seq, Transfers: transfers, Fee: fee}
+// paymentBody builds the canonical payment body for a send at sequence seq.
+func paymentBody(seed string, seq uint64, transfers []*tx.Transfer, fee uint64) *tx.Payment {
+	return &tx.Payment{From: []byte(addrFor(seed)), Seq: seq, Transfers: transfers, Fee: fee}
+}
+
+// nextRootFor returns the next_tree_root a settle at seq must carry (a fresh
+// tree root at the rotation bound, else empty).
+func nextRootFor(seed string, seq uint64) []byte {
 	params := tx.DefaultParams()
-	tree := (seq - 1) / uint64(params.TreeThreshold)
-	leaf := int((seq - 1) % uint64(params.TreeThreshold))
-	keyIndex := tree*uint64(params.TreeSize) + uint64(leaf)
-	var nextTreeRoot []byte
-	if leaf == params.TreeThreshold-1 {
-		next := params.WOTSTreeRoot([]byte(seed), tree+1)
-		nextTreeRoot = next[:]
+	if !params.AtRotationBound(seq) {
+		return nil
 	}
+	next := params.WOTSTreeRoot([]byte(seed), params.TreeOf(seq)+1)
+	return next[:]
+}
+
+// claimTx builds a ClaimSeq reserving seq with the given commitment. The claim
+// is signed by the claim-region key and proves it belongs to the stored tree.
+func claimTx(seed string, seq uint64, commitment [32]byte) []byte {
+	from := []byte(addrFor(seed))
+	params := tx.DefaultParams()
+	tree := params.TreeOf(seq)
+	msg := &tx.ClaimSeq{
+		From:       from,
+		Seq:        seq,
+		Commitment: commitment[:],
+		Sig:        params.WOTSSign([]byte(seed), params.ClaimKeyIndex(seq), tx.ClaimDigest(from, seq, commitment[:])),
+		AuthPath:   authPathBytes(params.WOTSTreeAuthPath([]byte(seed), tree, params.ClaimLeaf(seq))),
+	}
+	raw, err := tx.EncodeClaimSeq(msg)
+	if err != nil {
+		panic(err)
+	}
+	return raw
+}
+
+// settleTx builds the WOTS+-signed settle (SignPaymentTx) for the claimed
+// sequence seq, using the transaction-region key. At the rotation bound it
+// carries the next tree root.
+func settleTx(seed string, seq uint64, transfers []*tx.Transfer, fee uint64) []byte {
+	body := paymentBody(seed, seq, transfers, fee)
+	next := nextRootFor(seed, seq)
+	params := tx.DefaultParams()
+	tree := params.TreeOf(seq)
 	msg := &tx.SignPaymentTx{
 		Body:         body,
-		Sig:          params.WOTSSign([]byte(seed), keyIndex, tx.SignDigest(body, nextTreeRoot)),
-		AuthPath:     authPathBytes(params.WOTSTreeAuthPath([]byte(seed), tree, leaf)),
-		NextTreeRoot: nextTreeRoot,
+		Sig:          params.WOTSSign([]byte(seed), params.TxKeyIndex(seq), tx.SignDigest(body, next)),
+		AuthPath:     authPathBytes(params.WOTSTreeAuthPath([]byte(seed), tree, params.TxLeaf(seq))),
+		NextTreeRoot: next,
 	}
 	raw, err := tx.EncodeTx(msg)
 	if err != nil {
@@ -129,30 +156,44 @@ func signedTx(seed string, seq uint64, transfers []*tx.Transfer, fee uint64) []b
 	return raw
 }
 
-// rotateTx builds a WOTS+-signed RotateTreeTx from the wallet `seed`. `seq` is
-// the account's current sequence (to derive the tree), `leaf` the reserve leaf
-// used to authorise the rotation, and `nextTree` the tree index to rotate to.
-func rotateTx(seed string, seq, leaf, nextTree uint64) []byte {
-	from := addrFor(seed)
+// sendTxs builds the full two-phase send (claim + settle) for a payment, to be
+// applied together in one block: the claim reserves seq, the settle uses it.
+func sendTxs(seed string, seq uint64, transfers []*tx.Transfer, fee uint64) [][]byte {
+	body := paymentBody(seed, seq, transfers, fee)
+	next := nextRootFor(seed, seq)
+	return [][]byte{claimTx(seed, seq, tx.SignDigest(body, next)), settleTx(seed, seq, transfers, fee)}
+}
+
+// rotateSendTxs builds the full two-phase send (claim + settle) for an
+// emergency rotation to tree nextTree.
+func rotateSendTxs(seed string, seq uint64, nextTree uint64) [][]byte {
+	from := []byte(addrFor(seed))
 	params := tx.DefaultParams()
-	tree := seq / uint64(params.TreeThreshold)
-	keyIndex := tree*uint64(params.TreeSize) + leaf
 	next := params.WOTSTreeRoot([]byte(seed), nextTree)
-	body := &tx.RotateTreeBody{
-		From:         []byte(from),
-		Leaf:         leaf,
-		NextTreeRoot: next[:],
+	body := &tx.RotateTreeBody{From: from, Seq: seq, NextTreeRoot: next[:]}
+	commitment := tx.RotateDigest(body)
+	tree := params.TreeOf(seq)
+	claim := &tx.ClaimSeq{
+		From:       from,
+		Seq:        seq,
+		Commitment: commitment[:],
+		Sig:        params.WOTSSign([]byte(seed), params.ClaimKeyIndex(seq), tx.ClaimDigest(from, seq, commitment[:])),
+		AuthPath:   authPathBytes(params.WOTSTreeAuthPath([]byte(seed), tree, params.ClaimLeaf(seq))),
 	}
-	msg := &tx.RotateTreeTx{
+	rot := &tx.RotateTreeTx{
 		Body:     body,
-		Sig:      params.WOTSSign([]byte(seed), keyIndex, tx.RotateDigest(body)),
-		AuthPath: authPathBytes(params.WOTSTreeAuthPath([]byte(seed), tree, int(leaf))),
+		Sig:      params.WOTSSign([]byte(seed), params.TxKeyIndex(seq), commitment),
+		AuthPath: authPathBytes(params.WOTSTreeAuthPath([]byte(seed), tree, params.TxLeaf(seq))),
 	}
-	raw, err := tx.EncodeRotateTree(msg)
+	cr, err := tx.EncodeClaimSeq(claim)
 	if err != nil {
 		panic(err)
 	}
-	return raw
+	rr, err := tx.EncodeRotateTree(rot)
+	if err != nil {
+		panic(err)
+	}
+	return [][]byte{cr, rr}
 }
 
 // setSeq rewrites an account's stored sequence directly, simulating the
@@ -170,6 +211,7 @@ func setSeq(t *testing.T, app *SealStoreApp, addr string, seq uint64) {
 		t.Fatalf("account %q does not exist", addr)
 	}
 	a.Seq = seq
+	a.Pending = nil
 	val, err := marshalAccount(a)
 	if err != nil {
 		t.Fatalf("marshalAccount: %v", err)
@@ -182,19 +224,26 @@ func setSeq(t *testing.T, app *SealStoreApp, addr string, seq uint64) {
 	}
 }
 
-// validSignTxs returns a single well-formed signed payment tx from the wallet at
-// `seed` — enough for mempool-style validity checks, which only require a
-// successful Parse.
+// validSignTxs returns well-formed transaction raw bytes — enough for
+// mempool-style validity checks, which only require a successful Parse.
 func validSignTxs(seed string) [][]byte {
 	to := addrFor("payee-seed")
 	transfers := []*tx.Transfer{{To: []byte(to), Amount: 1}}
-	return [][]byte{signedTx(seed, 1, transfers, 0)}
+	return [][]byte{settleTx(seed, 1, transfers, 0), claimTx(seed, 1, [32]byte{0})}
 }
 
 // applyCode runs one block and returns the first tx's exec code (0 = accepted).
 func applyCode(t *testing.T, app *SealStoreApp, raw []byte) uint32 {
 	t.Helper()
 	return apply(t, app, raw).TxResults[0].Code
+}
+
+// send applies a full two-phase send and returns the settle's exec code
+// (0 = accepted). The claim (index 0) and settle (index 1) run in one block.
+func send(t *testing.T, app *SealStoreApp, seed string, seq uint64, transfers []*tx.Transfer, fee uint64) uint32 {
+	t.Helper()
+	raws := sendTxs(seed, seq, transfers, fee)
+	return apply(t, app, raws...).TxResults[1].Code
 }
 
 func TestIsValid(t *testing.T) {
@@ -289,8 +338,8 @@ func TestInitChainPreCredits(t *testing.T) {
 		t.Errorf("bob balance = %d, want 5", b.Balance)
 	}
 
-	// A pre-credited account is immediately spendable via a WOTS-signed payment.
-	if code := applyCode(t, app, signedTx("alice-seed", 1, []*tx.Transfer{{To: []byte(bob), Amount: 7}}, 1)); code != 0 {
+	// A pre-credited account is immediately spendable via a claim+settle.
+	if code := send(t, app, "alice-seed", 0, []*tx.Transfer{{To: []byte(bob), Amount: 7}}, 1); code != 0 {
 		t.Fatalf("spend from genesis account rejected: code = %d", code)
 	}
 	b2 := accountState(t, app, bob)
@@ -340,7 +389,7 @@ func TestSignPaymentOpensPayeeAccount(t *testing.T) {
 
 	// Bob pays carol; the credit lazily creates her account keyed by her
 	// address, with P seeded from the address itself.
-	if code := applyCode(t, app, signedTx("bob-seed", 1, []*tx.Transfer{{To: []byte(carol), Amount: 10}}, 0)); code != 0 {
+	if code := send(t, app, "bob-seed", 0, []*tx.Transfer{{To: []byte(carol), Amount: 10}}, 0); code != 0 {
 		t.Fatalf("sign code = %d, want 0", code)
 	}
 
@@ -364,7 +413,7 @@ func TestSignPaymentBadPayeeRejected(t *testing.T) {
 
 	// A payment leg to a non-address is rejected at FinalizeBlock: the chain
 	// never invents a hash (funds could lock forever).
-	if code := applyCode(t, app, signedTx("bob-seed", 1, []*tx.Transfer{{To: []byte("bob"), Amount: 1}}, 0)); code == 0 {
+	if code := send(t, app, "bob-seed", 0, []*tx.Transfer{{To: []byte("bob"), Amount: 1}}, 0); code == 0 {
 		t.Fatal("payment to bad payee accepted, want rejection")
 	}
 	if q := query(t, app, []byte("a/bob")); q.Log != "key does not exist" {
@@ -378,7 +427,7 @@ func TestSignPaymentHappyPathRotatesAndApplies(t *testing.T) {
 	carol := addrFor("carol-seed")
 	initChain(t, app, genesisFor(bob, 100))
 
-	if code := applyCode(t, app, signedTx("bob-seed", 1, []*tx.Transfer{{To: []byte(carol), Amount: 10}}, 5)); code != 0 {
+	if code := send(t, app, "bob-seed", 0, []*tx.Transfer{{To: []byte(carol), Amount: 10}}, 5); code != 0 {
 		t.Fatalf("sign code = %d, want 0", code)
 	}
 
@@ -389,10 +438,11 @@ func TestSignPaymentHappyPathRotatesAndApplies(t *testing.T) {
 	if b.Seq != 1 {
 		t.Errorf("bob seq = %d, want 1", b.Seq)
 	}
-	// One spend advances the leaf within tree 0; P is still the tree 0 root.
+	// One spend advances the sequence within tree 0; P is still the tree 0
+	// root.
 	bRoot := treeRoot("bob-seed", 0)
 	if !bytes.Equal(b.P, bRoot[:]) {
-		t.Errorf("bob P = %x, want %x (tree 0 root, leaf advanced)", b.P, bRoot)
+		t.Errorf("bob P = %x, want %x (tree 0 root, sequence advanced)", b.P, bRoot)
 	}
 	ca := accountState(t, app, carol)
 	if ca.Balance != 10 {
@@ -406,12 +456,13 @@ func TestSignPaymentReplayRejected(t *testing.T) {
 	carol := addrFor("carol-seed")
 	initChain(t, app, genesisFor(bob, 100))
 
-	txBytes := signedTx("bob-seed", 1, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
-	if code := applyCode(t, app, txBytes); code != 0 {
-		t.Fatalf("first spend code = %d, want 0", code)
+	raws := sendTxs("bob-seed", 0, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	if resp := apply(t, app, raws...); resp.TxResults[1].Code != 0 {
+		t.Fatalf("first spend code = %d, want 0", resp.TxResults[1].Code)
 	}
-	// Replaying the same tx (stale seq) must be rejected.
-	if code := applyCode(t, app, txBytes); code == 0 {
+	// Replaying the same send (stale seq) must be rejected: the claim no
+	// longer matches the account's advanced sequence.
+	if resp := apply(t, app, raws...); resp.TxResults[1].Code == 0 {
 		t.Fatal("replayed signed tx accepted, want rejection")
 	}
 }
@@ -422,10 +473,12 @@ func TestSignPaymentWrongSignatureRejected(t *testing.T) {
 	carol := addrFor("carol-seed")
 	initChain(t, app, genesisFor(bob, 100))
 
-	raw := signedTx("bob-seed", 1, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
-	// Corrupt the signature bytes in the marshaled form: find the sig length
-	// prefix and flip a byte inside the sig.
-	st, _, err := tx.Parse(raw)
+	// Build a valid claim, but corrupt the settle signature.
+	body := paymentBody("bob-seed", 0, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	commitment := tx.SignDigest(body, nextRootFor("bob-seed", 0))
+	claim := claimTx("bob-seed", 0, commitment)
+	raw := settleTx("bob-seed", 0, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	st, _, _, err := tx.Parse(raw)
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
@@ -436,7 +489,7 @@ func TestSignPaymentWrongSignatureRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeTx: %v", err)
 	}
-	if code := applyCode(t, app, badRaw); code == 0 {
+	if resp := apply(t, app, claim, badRaw); resp.TxResults[1].Code == 0 {
 		t.Fatal("signed tx with corrupted signature accepted, want rejection")
 	}
 }
@@ -447,10 +500,13 @@ func TestSignPaymentTamperedBodyRejected(t *testing.T) {
 	carol := addrFor("carol-seed")
 	initChain(t, app, genesisFor(bob, 100))
 
-	// Sign a payment of 1, then substitute the payee amount in the body without
-	// re-signing: the signature no longer verifies against the stored root.
-	raw := signedTx("bob-seed", 1, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
-	st, _, err := tx.Parse(raw)
+	// Claim a commitment for a payment of 1, then submit a settle of 999: the
+	// settle digest no longer matches the claimed commitment.
+	body := paymentBody("bob-seed", 0, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	commitment := tx.SignDigest(body, nextRootFor("bob-seed", 0))
+	claim := claimTx("bob-seed", 0, commitment)
+	raw := settleTx("bob-seed", 0, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	st, _, _, err := tx.Parse(raw)
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
@@ -461,8 +517,8 @@ func TestSignPaymentTamperedBodyRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeTx: %v", err)
 	}
-	if code := applyCode(t, app, evilRaw); code == 0 {
-		t.Fatal("signed tx with tampered body accepted, want rejection")
+	if resp := apply(t, app, claim, evilRaw); resp.TxResults[1].Code == 0 {
+		t.Fatal("settle with tampered body accepted, want rejection")
 	}
 }
 
@@ -472,7 +528,7 @@ func TestSignPaymentInsufficientBalance(t *testing.T) {
 	carol := addrFor("carol-seed")
 	initChain(t, app, genesisFor(bob, 10))
 
-	if code := applyCode(t, app, signedTx("bob-seed", 1, []*tx.Transfer{{To: []byte(carol), Amount: 11}}, 0)); code == 0 {
+	if code := send(t, app, "bob-seed", 0, []*tx.Transfer{{To: []byte(carol), Amount: 11}}, 0); code == 0 {
 		t.Fatal("payment exceeding balance accepted, want rejection")
 	}
 }
@@ -483,50 +539,114 @@ func TestSignPaymentOutOfOrderSeq(t *testing.T) {
 	carol := addrFor("carol-seed")
 	initChain(t, app, genesisFor(bob, 100))
 
-	// Seq 2 when the account is still at 0 is out of order.
-	if code := applyCode(t, app, signedTx("bob-seed", 2, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)); code == 0 {
+	// Seq 1 when the account is still at 0 is out of order: the claim reserves
+	// seq == state.Seq only.
+	if code := send(t, app, "bob-seed", 1, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0); code == 0 {
 		t.Fatal("out-of-order signed tx accepted, want rejection")
 	}
 }
 
+func TestSettleWithoutClaimRejected(t *testing.T) {
+	app := newTestApp(t)
+	bob := addrFor("bob-seed")
+	carol := addrFor("carol-seed")
+	initChain(t, app, genesisFor(bob, 100))
+
+	// A settle for a sequence that was never claimed must be rejected: the
+	// critical WOTS key must be reserved before use.
+	raw := settleTx("bob-seed", 0, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	if code := applyCode(t, app, raw); code == 0 {
+		t.Fatal("settle without a prior claim accepted, want rejection")
+	}
+}
+
+func TestDoubleClaimRejected(t *testing.T) {
+	app := newTestApp(t)
+	bob := addrFor("bob-seed")
+	carol := addrFor("carol-seed")
+	initChain(t, app, genesisFor(bob, 100))
+
+	// Two claims for the same sequence: only the first can reserve it, so an
+	// attacker (or a concurrent sender sharing the seed) cannot both win the
+	// sequence. The second claim is rejected.
+	body := paymentBody("bob-seed", 0, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	commitment := tx.SignDigest(body, nextRootFor("bob-seed", 0))
+	claim := claimTx("bob-seed", 0, commitment)
+	other := paymentBody("bob-seed", 0, []*tx.Transfer{{To: []byte(carol), Amount: 999}}, 0)
+	otherCommitment := tx.SignDigest(other, nextRootFor("bob-seed", 0))
+	otherClaim := claimTx("bob-seed", 0, otherCommitment)
+
+	if resp := apply(t, app, claim, otherClaim); resp.TxResults[0].Code != 0 {
+		t.Fatalf("first claim code = %d, want 0", resp.TxResults[0].Code)
+	}
+	if resp := apply(t, app, claim, otherClaim); resp.TxResults[1].Code == 0 {
+		t.Fatal("second claim for the same sequence accepted, want rejection")
+	}
+}
+
+func TestCommitmentMismatchRejected(t *testing.T) {
+	app := newTestApp(t)
+	bob := addrFor("bob-seed")
+	carol := addrFor("carol-seed")
+	initChain(t, app, genesisFor(bob, 100))
+
+	// The claim commits to a payment of 1, but the settle spends 999. Even with
+	// a valid signature for the settle body, the commitment bound by the claim
+	// does not match, so the sequence cannot be redirected.
+	body1 := paymentBody("bob-seed", 0, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	commitment := tx.SignDigest(body1, nextRootFor("bob-seed", 0))
+	claim := claimTx("bob-seed", 0, commitment)
+	raw := settleTx("bob-seed", 0, []*tx.Transfer{{To: []byte(carol), Amount: 999}}, 0)
+	if resp := apply(t, app, claim, raw); resp.TxResults[1].Code == 0 {
+		t.Fatal("settle with a different body than committed accepted, want rejection")
+	}
+}
+
 func TestSignPaymentNextTreeRootBelowThresholdRejected(t *testing.T) {
-	// Below the rotation threshold next_tree_root must be absent; carrying one
+	// Below the rotation bound next_tree_root must be absent; carrying one
 	// (even a well-formed root) is rejected.
 	app := newTestApp(t)
 	bob := addrFor("bob-seed")
 	carol := addrFor("carol-seed")
 	initChain(t, app, genesisFor(bob, 100))
 
-	raw := signedTx("bob-seed", 1, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
-	st, _, err := tx.Parse(raw)
+	body := paymentBody("bob-seed", 0, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	commitment := tx.SignDigest(body, nextRootFor("bob-seed", 0))
+	claim := claimTx("bob-seed", 0, commitment)
+	raw := settleTx("bob-seed", 0, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	st, _, _, err := tx.Parse(raw)
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
 	evil := proto.Clone(st).(*tx.SignPaymentTx)
-	evil.NextTreeRoot = []byte{0xde, 0xad, 0xbe, 0xef} // non-empty below threshold
+	evil.NextTreeRoot = []byte{0xde, 0xad, 0xbe, 0xef} // non-empty below bound
 	evilRaw, err := tx.EncodeTx(evil)
 	if err != nil {
 		t.Fatalf("EncodeTx: %v", err)
 	}
-	if code := applyCode(t, app, evilRaw); code == 0 {
+	if resp := apply(t, app, claim, evilRaw); resp.TxResults[1].Code == 0 {
 		t.Fatal("payment below threshold carrying next_tree_root accepted, want rejection")
 	}
 }
 
 func TestSignPaymentTamperedNextTreeRootRejected(t *testing.T) {
-	// At the rotation threshold the NextTreeRoot is bound into the signed
-	// digest, so an attacker cannot take a valid signed payment and substitute
-	// a garbage root to lock the account.
+	// At the rotation bound the NextTreeRoot is bound into the signed digest
+	// and the claim commitment, so an attacker cannot substitute a garbage root
+	// to lock the account.
 	app := newTestApp(t)
 	bob := addrFor("bob-seed")
 	carol := addrFor("carol-seed")
 	initChain(t, app, genesisFor(bob, 100))
 
-	// Simulate 203 prior spends: the next spend (seq 204) is at the threshold.
-	setSeq(t, app, bob, 203)
+	// Simulate 127 prior sends: the next send (seq 127) is at the rotation
+	// bound of tree 0.
+	setSeq(t, app, bob, 127)
 
-	raw := signedTx("bob-seed", 204, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
-	st, _, err := tx.Parse(raw)
+	body := paymentBody("bob-seed", 127, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	commitment := tx.SignDigest(body, nextRootFor("bob-seed", 127))
+	claim := claimTx("bob-seed", 127, commitment)
+	raw := settleTx("bob-seed", 127, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	st, _, _, err := tx.Parse(raw)
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
@@ -536,14 +656,14 @@ func TestSignPaymentTamperedNextTreeRootRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeTx: %v", err)
 	}
-	if code := applyCode(t, app, evilRaw); code == 0 {
+	if resp := apply(t, app, claim, evilRaw); resp.TxResults[1].Code == 0 {
 		t.Fatal("signed tx with tampered NextTreeRoot accepted, want rejection")
 	}
 
-	// The account must be untouched (still at seq 203, spendable by its wallet).
+	// The account must be untouched (still at seq 127, spendable by its wallet).
 	b := accountState(t, app, bob)
-	if b.Seq != 203 {
-		t.Errorf("bob seq = %d after tampered tx, want 203 (account locked?)", b.Seq)
+	if b.Seq != 127 {
+		t.Errorf("bob seq = %d after tampered tx, want 127 (account locked?)", b.Seq)
 	}
 	bRoot := treeRoot("bob-seed", 0)
 	if !bytes.Equal(b.P, bRoot[:]) {
@@ -557,8 +677,11 @@ func TestSignPaymentTamperedAuthPathRejected(t *testing.T) {
 	carol := addrFor("carol-seed")
 	initChain(t, app, genesisFor(bob, 100))
 
-	raw := signedTx("bob-seed", 1, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
-	st, _, err := tx.Parse(raw)
+	body := paymentBody("bob-seed", 0, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	commitment := tx.SignDigest(body, nextRootFor("bob-seed", 0))
+	claim := claimTx("bob-seed", 0, commitment)
+	raw := settleTx("bob-seed", 0, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	st, _, _, err := tx.Parse(raw)
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
@@ -570,39 +693,39 @@ func TestSignPaymentTamperedAuthPathRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeTx: %v", err)
 	}
-	if code := applyCode(t, app, evilRaw); code == 0 {
+	if resp := apply(t, app, claim, evilRaw); resp.TxResults[1].Code == 0 {
 		t.Fatal("signed tx with tampered auth path accepted, want rejection")
 	}
 }
 
 func TestSignPaymentRotatesTreeAtThreshold(t *testing.T) {
-	// When the payment slots of a tree are exhausted, the next payment must
+	// When the transaction slots of a tree are exhausted, the next settle must
 	// carry next_tree_root and the account rotates to a fresh tree.
 	app := newTestApp(t)
 	bob := addrFor("bob-seed")
 	carol := addrFor("carol-seed")
 	initChain(t, app, genesisFor(bob, 100))
 
-	// Simulate 203 prior spends: the next spend (seq 204) is the last payment
-	// slot (leaf 203) of tree 0.
-	setSeq(t, app, bob, 203)
+	// Simulate 127 prior sends: the next send (seq 127) is the last
+	// transaction slot (leaf 255) of tree 0.
+	setSeq(t, app, bob, 127)
 
-	if code := applyCode(t, app, signedTx("bob-seed", 204, []*tx.Transfer{{To: []byte(carol), Amount: 10}}, 5)); code != 0 {
+	if code := send(t, app, "bob-seed", 127, []*tx.Transfer{{To: []byte(carol), Amount: 10}}, 5); code != 0 {
 		t.Fatalf("threshold spend code = %d, want 0", code)
 	}
 
 	b := accountState(t, app, bob)
-	if b.Seq != 204 {
-		t.Errorf("bob seq = %d, want 204", b.Seq)
+	if b.Seq != 128 {
+		t.Errorf("bob seq = %d, want 128", b.Seq)
 	}
-	// P rotated to tree 1's root; the next payment uses leaf 0 of tree 1.
+	// P rotated to tree 1's root; the next send uses tree 1.
 	bRoot := treeRoot("bob-seed", 1)
 	if !bytes.Equal(b.P, bRoot[:]) {
 		t.Errorf("bob P = %x, want %x (rotated to tree 1)", b.P, bRoot)
 	}
 
-	// Tree 1's leaf 0 is now spendable (seq 205, tree 1, leaf 0).
-	if code := applyCode(t, app, signedTx("bob-seed", 205, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)); code != 0 {
+	// Tree 1 is now spendable (seq 128, tree 1).
+	if code := send(t, app, "bob-seed", 128, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0); code != 0 {
 		t.Fatalf("spend in tree 1 rejected: code = %d", code)
 	}
 }
@@ -612,24 +735,24 @@ func TestRotateTreeHappyPath(t *testing.T) {
 	bob := addrFor("bob-seed")
 	initChain(t, app, genesisFor(bob, 100))
 
-	// Bob has spent 100 leaves of tree 0 (seq 100); a reserve leaf (e.g. 220)
-	// authorises the emergency rotation to tree 1.
+	// Bob has completed 100 sends of tree 0 (seq 100); an emergency rotation
+	// to tree 1 settles seq 100.
 	setSeq(t, app, bob, 100)
-	if code := applyCode(t, app, rotateTx("bob-seed", 100, 220, 1)); code != 0 {
-		t.Fatalf("rotate code = %d, want 0", code)
+	if resp := apply(t, app, rotateSendTxs("bob-seed", 100, 1)...); resp.TxResults[1].Code != 0 {
+		t.Fatalf("rotate code = %d, want 0", resp.TxResults[1].Code)
 	}
 
 	b := accountState(t, app, bob)
-	if b.Seq != 204 {
-		t.Errorf("bob seq = %d, want 204 (start of tree 1)", b.Seq)
+	if b.Seq != 128 {
+		t.Errorf("bob seq = %d, want 128 (start of tree 1)", b.Seq)
 	}
 	bRoot := treeRoot("bob-seed", 1)
 	if !bytes.Equal(b.P, bRoot[:]) {
 		t.Errorf("bob P = %x, want %x (rotated to tree 1)", b.P, bRoot)
 	}
 
-	// Tree 1 is immediately spendable from leaf 0 (seq 205).
-	if code := applyCode(t, app, signedTx("bob-seed", 205, []*tx.Transfer{{To: []byte(addrFor("carol-seed")), Amount: 1}}, 0)); code != 0 {
+	// Tree 1 is immediately spendable from seq 128.
+	if code := send(t, app, "bob-seed", 128, []*tx.Transfer{{To: []byte(addrFor("carol-seed")), Amount: 1}}, 0); code != 0 {
 		t.Fatalf("spend after emergency rotation rejected: code = %d", code)
 	}
 }
@@ -642,76 +765,41 @@ func TestRotateTreeReplayRejected(t *testing.T) {
 	initChain(t, app, genesisFor(bob, 100))
 
 	setSeq(t, app, bob, 100)
-	rot := rotateTx("bob-seed", 100, 220, 1)
-	if code := applyCode(t, app, rot); code != 0 {
-		t.Fatalf("first rotate code = %d, want 0", code)
+	raws := rotateSendTxs("bob-seed", 100, 1)
+	if resp := apply(t, app, raws...); resp.TxResults[1].Code != 0 {
+		t.Fatalf("first rotate code = %d, want 0", resp.TxResults[1].Code)
 	}
-	if code := applyCode(t, app, rot); code == 0 {
+	if resp := apply(t, app, raws...); resp.TxResults[1].Code == 0 {
 		t.Fatal("replayed rotate tx accepted, want rejection")
 	}
 }
 
-func TestRotateTreeReserveLeafEnforced(t *testing.T) {
-	// Only reserve leaves [TreeThreshold, TreeSize) can authorise a rotation;
-	// payment-slot leaves and out-of-range leaves are rejected.
-	app := newTestApp(t)
-	bob := addrFor("bob-seed")
-	initChain(t, app, genesisFor(bob, 100))
-
-	setSeq(t, app, bob, 100)
-	for _, leaf := range []uint64{0, 203} {
-		if code := applyCode(t, app, rotateTx("bob-seed", 100, leaf, 1)); code == 0 {
-			t.Errorf("rotate with payment-slot leaf %d accepted, want rejection", leaf)
-		}
-	}
-
-	// Out-of-range leaves are rejected by the range check before signature
-	// verification, so a valid auth path for a reserve leaf is used.
-	params := tx.DefaultParams()
-	next := params.WOTSTreeRoot([]byte("bob-seed"), 1)
-	body := &tx.RotateTreeBody{From: []byte(bob), Leaf: 256, NextTreeRoot: next[:]}
-	msg := &tx.RotateTreeTx{
-		Body:     body,
-		Sig:      params.WOTSSign([]byte("bob-seed"), 220, tx.RotateDigest(body)),
-		AuthPath: authPathBytes(params.WOTSTreeAuthPath([]byte("bob-seed"), 0, 220)),
-	}
-	raw, err := tx.EncodeRotateTree(msg)
-	if err != nil {
-		t.Fatalf("EncodeRotateTree: %v", err)
-	}
-	if code := applyCode(t, app, raw); code == 0 {
-		t.Error("rotate with out-of-range leaf accepted, want rejection")
-	}
-
-	// A reserve leaf is accepted.
-	if code := applyCode(t, app, rotateTx("bob-seed", 100, 220, 1)); code != 0 {
-		t.Fatalf("rotate with reserve leaf rejected: code = %d", code)
-	}
-}
-
 func TestRotateTreeWrongSignatureRejected(t *testing.T) {
-	// A rotation signed by a payment-slot leaf's key (even though the body
-	// claims a reserve leaf) must fail: the auth path proves the claimed leaf,
-	// and the signature reconstructs a different leaf's root.
+	// A rotation whose settle is signed by the wrong region's key must fail:
+	// the claim is in the claim region, the settle must be in the transaction
+	// region, so a claim-region signature cannot settle a rotation.
 	app := newTestApp(t)
 	bob := addrFor("bob-seed")
 	initChain(t, app, genesisFor(bob, 100))
 
 	setSeq(t, app, bob, 100)
-	// Sign with key index 0 (leaf 0) but claim leaf 220 in the body.
 	params := tx.DefaultParams()
 	next := params.WOTSTreeRoot([]byte("bob-seed"), 1)
-	body := &tx.RotateTreeBody{From: []byte(bob), Leaf: 220, NextTreeRoot: next[:]}
-	msg := &tx.RotateTreeTx{
+	body := &tx.RotateTreeBody{From: []byte(bob), Seq: 100, NextTreeRoot: next[:]}
+	commitment := tx.RotateDigest(body)
+	claim := claimTx("bob-seed", 100, commitment)
+	// Sign the rotation with the claim-region key (wrong region) while claiming
+	// the transaction region.
+	rot := &tx.RotateTreeTx{
 		Body:     body,
-		Sig:      params.WOTSSign([]byte("bob-seed"), 0, tx.RotateDigest(body)),
-		AuthPath: authPathBytes(params.WOTSTreeAuthPath([]byte("bob-seed"), 0, 220)),
+		Sig:      params.WOTSSign([]byte("bob-seed"), params.ClaimKeyIndex(100), commitment),
+		AuthPath: authPathBytes(params.WOTSTreeAuthPath([]byte("bob-seed"), 0, params.TxLeaf(100))),
 	}
-	raw, err := tx.EncodeRotateTree(msg)
+	raw, err := tx.EncodeRotateTree(rot)
 	if err != nil {
 		t.Fatalf("EncodeRotateTree: %v", err)
 	}
-	if code := applyCode(t, app, raw); code == 0 {
-		t.Fatal("rotate signed by the wrong leaf accepted, want rejection")
+	if resp := apply(t, app, claim, raw); resp.TxResults[1].Code == 0 {
+		t.Fatal("rotation signed by the wrong region accepted, want rejection")
 	}
 }
