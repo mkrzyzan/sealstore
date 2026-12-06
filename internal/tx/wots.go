@@ -108,7 +108,7 @@ func (p Params) ClaimLeaf(s uint64) int { return int(s % uint64(p.ClaimSize)) }
 // TxLeaf returns the in-tree transaction-region leaf for the send at sequence
 // s. Claim and settle for one send share a tree, so they verify against the
 // same stored root P.
-func (p Params) TxLeaf(s uint64) int { return p.ClaimSize + int(s % uint64(p.TxSize())) }
+func (p Params) TxLeaf(s uint64) int { return p.ClaimSize + int(s%uint64(p.TxSize())) }
 
 // TreeOf returns the Merkle tree index containing the send at sequence s.
 func (p Params) TreeOf(s uint64) uint64 { return s / uint64(p.ClaimSize) }

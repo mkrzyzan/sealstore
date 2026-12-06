@@ -399,7 +399,7 @@ func (m *SealStoreApp) processRotateTree(r *tx.RotateTreeTx) error {
 	// start of the next tree (tree = seq/ClaimSize and leaf = seq%ClaimSize
 	// stay derived).
 	state.P = r.Body.NextTreeRoot
-	state.Seq = (state.Seq/uint64(params.ClaimSize)+1)*uint64(params.ClaimSize)
+	state.Seq = (state.Seq/uint64(params.ClaimSize) + 1) * uint64(params.ClaimSize)
 	state.Pending = nil
 	val, err := marshalAccount(state)
 	if err != nil {

@@ -28,12 +28,12 @@ import (
 // Transfer, Payment, SignPaymentTx, RotateTreeBody, RotateTreeTx and ClaimSeq
 // are the generated protobuf messages.
 type (
-	Transfer        = sealstore.Transfer
-	Payment         = sealstore.Payment
-	SignPaymentTx   = sealstore.SignPaymentTx
-	RotateTreeBody  = sealstore.RotateTreeBody
-	RotateTreeTx    = sealstore.RotateTreeTx
-	ClaimSeq        = sealstore.ClaimSeq
+	Transfer       = sealstore.Transfer
+	Payment        = sealstore.Payment
+	SignPaymentTx  = sealstore.SignPaymentTx
+	RotateTreeBody = sealstore.RotateTreeBody
+	RotateTreeTx   = sealstore.RotateTreeTx
+	ClaimSeq       = sealstore.ClaimSeq
 )
 
 // Parse decodes a raw transaction (the Tx envelope) into the concrete payload.
@@ -123,7 +123,7 @@ func ClaimDigest(from []byte, seq uint64, commitment []byte) [32]byte {
 	buf = append(buf, from...)
 	var sb [8]byte
 	for i := 0; i < 8; i++ {
-		sb[i] = byte(seq>>(8*i))
+		sb[i] = byte(seq >> (8 * i))
 	}
 	buf = append(buf, sb[:]...)
 	buf = append(buf, commitment...)
