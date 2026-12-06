@@ -71,11 +71,37 @@ the chain only needs one-wayness. Because WOTS+ steps are keyed and masked, an
 `n = 16` chain does not weaken the scheme the way a 16-byte chain would in
 classic WOTS. Parameters: `w=8`, `n=16`, `DigestLen=32`.
 
+## Security level
+
+The parameter set in `DefaultParams` is `w = 8`, `n = 16` bytes, 34 chains
+(32 message chunks + 2 checksum), 256 leaves per tree. Its security:
+
+| | Classical | Grover (quantum) |
+|---|---|---|
+| Hash-based one-time signature | 128-bit | 64-bit |
+| Merkle tree root (`sha256`) | 256-bit collision | 128-bit collision |
+
+So the current default is a **prototype** parameter set. The chain is genuinely
+hash-based — no curve math, nothing for Shor to attack — but 64-bit post-quantum
+security is not a production claim. `n = 24` gives 192/96-bit (1.5× signature
+size), `n = 32` gives 256/128-bit (2×). Changing `n` changes every WOTS+ root,
+so every address and every stored `P` — it is a hard fork, which is why it has
+not been done quietly.
+
 ## Open issue 1 — Root does not pin the account's current state
 
 `P` is a commitment to the current key's per-chain public values but does not
 itself encode `seq` or `balance`. Replay is prevented by the `seq` check and
 rotation; this is the same trust model as before and is considered acceptable.
+
+## Open issue 2 — a claim that is never settled bricks the account
+
+`processClaimSeq` refuses a new claim while `Pending` is set, and the only thing
+that clears `Pending` is a matching settle or rotation. A wallet that crashes
+between the two phases (or signs a settle the chain then rejects for an
+unrelated reason) leaves the account permanently unspendable: no expiry, no
+cancel, no override. This is the highest-impact correctness gap in the app, not
+a cryptographic one — see [CONTRIBUTING.md](CONTRIBUTING.md#known-gaps-ranked-by-usefulness).
 
 ## Accepted limitations
 

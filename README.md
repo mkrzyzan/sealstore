@@ -6,6 +6,21 @@ signs each payment with a hash-chain one-time key derived from its seed; only
 `sha256` stands between an attacker and the funds, and the spent key is burned
 on use.
 
+[![ci](https://github.com/mkrzyzan/sealstore/actions/workflows/ci.yml/badge.svg)](https://github.com/mkrzyzan/sealstore/actions/workflows/ci.yml)
+[![Go](https://img.shields.io/badge/go-1.25%2B-00ADD8?logo=go)](go.mod)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+**Try it in one command** — no node, no network, ~4 seconds:
+
+```bash
+go run ./cmd/sealstore-demo
+```
+
+It creates a genesis account, reserves a sequence, settles a WOTS+-signed
+payment through the real ABCI path (`InitChain` → `FinalizeBlock` → `Commit`),
+prints the resulting balances, and shows a replayed claim being rejected. For
+measured timings and byte sizes see [BENCHMARKS.md](BENCHMARKS.md).
+
 ## 🤔 What problem it solves
 
 Shor's algorithm breaks ECDSA: every signed payment exposes the public key, and
@@ -44,6 +59,14 @@ slots of a tree run low, the next payment rotates to a fresh tree; a dedicated
   knowledge of the key and pins the exact payment body (a miner cannot swap in
   a different payment).
 
+**Security level, stated plainly.** With 16-byte chains the scheme is
+**128-bit classical and 64-bit under Grover's algorithm** — 34 chains of 16-byte
+values, 32 message chunks plus a 2-chunk checksum. That is a prototyping
+parameter, not a production one: 64-bit post-quantum is not something to
+advertise. `HashLen = 24` gives 192/96-bit at 1.5× the signature size,
+`HashLen = 32` gives 256/128-bit at 2×. Changing it changes every address and
+root, so it is a hard fork — see [SECURITY.md](SECURITY.md).
+
 Transactions are protobuf-encoded (`proto/sealstore/sealstore.proto`). Full
 spec: [`docs/wots-signed-payments.md`](docs/wots-signed-payments.md). The
 message-class model and the two-phase **claim-reveal** protocol that prevents
@@ -54,8 +77,8 @@ one-time-key reuse are specified in
 
 | | WOTS+ (this chain) | ECDSA payment (typical) |
 |---|---|---|
-| **Byte footprint** | ~544 B in 1 tx (signature dominated by 34×16-B chains) | ~110 B in 1 tx — Bitcoin P2WPKH or Ethereum (65 B r‖s‖v) |
-| **Computation** | ~34 chains × avg ~127 hashes to verify (~4k sha256, ~µs) — no curve math | 1 ECDSA verify (double scalar multiplication, ~50–100 µs) |
+| **Byte footprint** | 544 B signature + 256 B auth path = 800 B; ~963 B protobuf per settle, plus a ~922 B claim | ~110 B in 1 tx — Bitcoin P2WPKH or Ethereum (65 B r‖s‖v) |
+| **Computation** | ~34 chains × ~4k sha256 to verify — measured **1.0 ms** per verify, no curve math | 1 ECDSA verify (double scalar multiplication, ~50–100 µs) |
 | **Post-quantum** | Resistant (hash-based); Grover halves strength only | Broken by Shor's algorithm |
 | **Blockchain ops** | 2 txs (claim + settle); one WOTS-signed payment with a reserved one-time key | 1 tx; two balance writes |
 
@@ -180,11 +203,16 @@ claimed, redirecting a claimed sequence to a different message, reusing a spent
 key, or substituting the payee all fail — the claim reserves the exact sequence
 and the settle's signature binds the exact body.
 
-## ✅ Tests
+## ✅ Tests and benchmarks
 
 ```bash
-go test ./...
+go test ./...     # unit + state tests (~3 min)
+make bench        # timings, pinned wire sizes, end-to-end demo
+make demo         # one payment through the ABCI path, in-process, ~4 s
 ```
+
+Measured numbers and their method: [BENCHMARKS.md](BENCHMARKS.md). The gaps
+worth fixing, ranked, are listed in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## 📚 References
 

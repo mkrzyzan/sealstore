@@ -94,6 +94,11 @@ func (p Params) checksumChunks() int {
 // numChains is the total number of WOTS chains (message + checksum chunks).
 func (p Params) numChains() int { return p.messageChunks() + p.checksumChunks() }
 
+// NumChains exposes the derived chain count for callers outside the package
+// (benchmarks, the demo, cost accounting). It is always messageChunks +
+// checksumChunks, so it is a property of the parameters, not a tunable.
+func (p Params) NumChains() int { return p.numChains() }
+
 // TxSize is the number of leaves in the critical transaction region.
 func (p Params) TxSize() int { return p.TreeSize - p.ClaimSize }
 
