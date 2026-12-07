@@ -80,10 +80,11 @@ one-time-key reuse are specified in
 | **Byte footprint** | 544 B signature + 256 B auth path = 800 B; ~963 B protobuf per settle, plus a ~922 B claim | ~110 B in 1 tx — Bitcoin P2WPKH or Ethereum (65 B r‖s‖v) |
 | **Computation** | ~34 chains × ~4k sha256 to verify — measured **1.0 ms** per verify, no curve math | 1 ECDSA verify (double scalar multiplication, ~50–100 µs) |
 | **Post-quantum** | Resistant (hash-based); Grover halves strength only | Broken by Shor's algorithm |
-| **Blockchain ops** | 2 txs (claim + settle); one WOTS-signed payment with a reserved one-time key | 1 tx; two balance writes |
+| **Blockchain ops** | 2 txs *and 2 WOTS+ signatures* per send: a signed claim (922 B) then the signed settle (963 B), in two blocks | 1 tx, 1 signature; two balance writes |
 
-- **You pay:** a much larger signature and one-time keys (each account must
-  rotate to a fresh root every spend), plus **two on-chain steps per send**
+- **You pay:** a much larger signature and one-time keys (each send burns one
+  key; the account rotates to a fresh tree root every 128 sends), plus **two
+  on-chain steps per send**
   (a claim reserves the sequence, then the settle signs it — see
   [`docs/claim-reveal-protocol.md`](docs/claim-reveal-protocol.md)).
 - **You gain:** quantum-resistant signatures with only stdlib `sha256`, no curve
