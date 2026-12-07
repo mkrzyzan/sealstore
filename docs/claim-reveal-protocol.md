@@ -1,3 +1,11 @@
+> **Status (v0.1.1): the commitment is gone.** The claim now signs
+> `(from, seq)` only, so two concurrent claims are byte-identical and cannot leak
+> the claim key. Wherever this document says `commitment`, read *none*: the
+> settle's own WOTS+ signature is the authorisation, and the claim is a pure
+> reservation (`Pending{seq}`). Section numbers and the sequence diagram below
+> describe the superseded design; the reasoning about key regions, rotation and
+> replay still holds.
+
 # Message Classes and the Claim-Reveal Protocol
 
 This document describes how SealStore prevents the one failure mode a WOTS+

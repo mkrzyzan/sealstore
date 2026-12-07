@@ -146,7 +146,7 @@ func TestRoundTripClaimSeq(t *testing.T) {
 	from := []byte(hexAddr(0xaa))
 	commitment := [32]byte{0x0f, 0x1e}
 	seq := uint64(1)
-	digest := ClaimDigest(from, seq, commitment[:])
+	digest := ClaimDigest(from, seq)
 	path := params.WOTSTreeAuthPath(seed, 0, params.ClaimLeaf(seq))
 	in := &ClaimSeq{
 		From:       from,

@@ -154,6 +154,30 @@ address until the first spend). Anything that isn't a 64-hex address is
 rejected — the chain never invents a hash, since funds sent to a hash whose seed
 nobody knows would be locked forever.
 
+### Why two phases: the multi-wallet problem
+
+One WOTS+ key signs exactly one message. Two wallets sharing a seed — laptop and
+phone, or a retry after an RPC timeout — both read `seq = 5` and both sign a
+payment with the key at leaf `128 + 5`. That is a key used twice, and two
+signatures under one WOTS+ key recover it.
+
+The claim makes the key index a function of *committed chain state* rather than
+of what the wallet last saw:
+
+```
+seq 5 ─┬─ claim from laptop ─▶ granted ─▶ settles with tx key 128+5 (burned)
+       └─ claim from phone  ─▶ refused ─▶ re-reads seq, retries at 6
+```
+
+Only the wallet the chain grants the sequence to ever signs with the critical
+key. The claim itself is signed with a separate **claim-region** key, so a lost
+race costs a claim key, not the payment key.
+
+Claims are byte-identical for the same `(account, seq)`, because the claim signs
+nothing else — so a concurrent claim reveals no new signature material. The
+settle's own WOTS+ signature is what authorises the funds; the claim only
+decides who gets to produce it.
+
 **Funds move by a two-phase claim-reveal send** (a `ClaimSeq` then a
 `SignPaymentTx`). Each send reserves the account's current `seq` with a relaxed
 **claim**, then signs the payment with the **transaction-region** key for that
@@ -161,15 +185,14 @@ reserved sequence. See [`docs/claim-reveal-protocol.md`](docs/claim-reveal-proto
 for the full protocol; the short version:
 
 1. **Claim:** the wallet reads `seq = s`, derives `tree = s/128`, and signs a
-   `ClaimSeq` (commitment = hash of the payment body plus `next_tree_root`) with
-   the **claim key** at leaf `s % 128`. The chain grants the sequence to exactly
-   one claim, recording `Pending{s, commitment}`. Concurrent senders sharing the
-   seed cannot both win it, so no two sends ever share a one-time key.
+   `ClaimSeq` over `(account, s)` with the **claim key** at leaf `s % 128`. The
+   chain grants the sequence to exactly one claim (`Pending{s}`), so two
+   concurrent senders cannot both sign a payment with the same one-time key.
 2. **Settle:** the winner signs the payment body with the **transaction key** at
    leaf `128 + (s % 128)`, carrying the Merkle auth path proving that leaf
-   belongs to the stored tree root `P`. The chain accepts it only for the
-   claimed sequence whose commitment matches, applies the transfers, advances
-   `seq`, and clears `Pending`. When `s % 128 == 127` the settle must carry
+   belongs to the stored tree root `P`. The chain accepts it for the claimed
+   sequence, applies the transfers, advances `seq`, and clears `Pending`. When
+   `s % 128 == 127` the settle must carry
    `next_tree_root = WOTSTreeRoot(seed, tree+1)` and the account rotates to a
    fresh tree; the rotation target is bound into the signed digest, so an
    attacker cannot substitute a garbage root to lock the account.

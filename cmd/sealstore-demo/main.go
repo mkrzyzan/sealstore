@@ -90,13 +90,12 @@ func run() error {
 	}
 	commitment := tx.SignDigest(body, nil)
 
-	claimDigest := tx.ClaimDigest([]byte(payer), 0, commitment[:])
+	claimDigest := tx.ClaimDigest([]byte(payer), 0)
 	claim := &tx.ClaimSeq{
-		From:       []byte(payer),
-		Seq:        0,
-		Commitment: commitment[:],
-		Sig:        params.WOTSSign(payerSeed, params.ClaimKeyIndex(0), claimDigest),
-		AuthPath:   authPathBytes(params.WOTSTreeAuthPath(payerSeed, params.TreeOf(0), params.ClaimLeaf(0))),
+		From:     []byte(payer),
+		Seq:      0,
+		Sig:      params.WOTSSign(payerSeed, params.ClaimKeyIndex(0), claimDigest),
+		AuthPath: authPathBytes(params.WOTSTreeAuthPath(payerSeed, params.TreeOf(0), params.ClaimLeaf(0))),
 	}
 	claimRaw, err := tx.EncodeClaimSeq(claim)
 	if err != nil {

@@ -122,11 +122,10 @@ func claimTx(seed string, seq uint64, commitment [32]byte) []byte {
 	params := tx.DefaultParams()
 	tree := params.TreeOf(seq)
 	msg := &tx.ClaimSeq{
-		From:       from,
-		Seq:        seq,
-		Commitment: commitment[:],
-		Sig:        params.WOTSSign([]byte(seed), params.ClaimKeyIndex(seq), tx.ClaimDigest(from, seq, commitment[:])),
-		AuthPath:   authPathBytes(params.WOTSTreeAuthPath([]byte(seed), tree, params.ClaimLeaf(seq))),
+		From:     from,
+		Seq:      seq,
+		Sig:      params.WOTSSign([]byte(seed), params.ClaimKeyIndex(seq), tx.ClaimDigest(from, seq)),
+		AuthPath: authPathBytes(params.WOTSTreeAuthPath([]byte(seed), tree, params.ClaimLeaf(seq))),
 	}
 	raw, err := tx.EncodeClaimSeq(msg)
 	if err != nil {
@@ -174,11 +173,10 @@ func rotateSendTxs(seed string, seq uint64, nextTree uint64) [][]byte {
 	commitment := tx.RotateDigest(body)
 	tree := params.TreeOf(seq)
 	claim := &tx.ClaimSeq{
-		From:       from,
-		Seq:        seq,
-		Commitment: commitment[:],
-		Sig:        params.WOTSSign([]byte(seed), params.ClaimKeyIndex(seq), tx.ClaimDigest(from, seq, commitment[:])),
-		AuthPath:   authPathBytes(params.WOTSTreeAuthPath([]byte(seed), tree, params.ClaimLeaf(seq))),
+		From:     from,
+		Seq:      seq,
+		Sig:      params.WOTSSign([]byte(seed), params.ClaimKeyIndex(seq), tx.ClaimDigest(from, seq)),
+		AuthPath: authPathBytes(params.WOTSTreeAuthPath([]byte(seed), tree, params.ClaimLeaf(seq))),
 	}
 	rot := &tx.RotateTreeTx{
 		Body:     body,
@@ -584,21 +582,32 @@ func TestDoubleClaimRejected(t *testing.T) {
 	}
 }
 
-func TestCommitmentMismatchRejected(t *testing.T) {
+func TestConcurrentClaimsAreByteIdentical(t *testing.T) {
+	// Two senders sharing a seed, racing for the same sequence, must produce
+	// byte-identical claim transactions: the claim signs (account, seq) and
+	// nothing else. Identical signatures leak nothing, whereas two different
+	// signatures under the same one-time claim key would hand an observer the
+	// partial chains needed to recover it.
 	app := newTestApp(t)
-	bob := addrFor("bob-seed")
-	carol := addrFor("carol-seed")
-	initChain(t, app, genesisFor(bob, 100))
+	initChain(t, app, genesisFor(addrFor("bob-seed"), 100))
 
-	// The claim commits to a payment of 1, but the settle spends 999. Even with
-	// a valid signature for the settle body, the commitment bound by the claim
-	// does not match, so the sequence cannot be redirected.
-	body1 := paymentBody("bob-seed", 0, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
-	commitment := tx.SignDigest(body1, nextRootFor("bob-seed", 0))
-	claim := claimTx("bob-seed", 0, commitment)
-	raw := settleTx("bob-seed", 0, []*tx.Transfer{{To: []byte(carol), Amount: 999}}, 0)
-	if resp := apply(t, app, claim, raw); resp.TxResults[1].Code == 0 {
-		t.Fatal("settle with a different body than committed accepted, want rejection")
+	carol := addrFor("carol-seed")
+	bodyA := paymentBody("bob-seed", 0, []*tx.Transfer{{To: []byte(carol), Amount: 1}}, 0)
+	bodyB := paymentBody("bob-seed", 0, []*tx.Transfer{{To: []byte(carol), Amount: 50}}, 0)
+
+	claimA := claimTx("bob-seed", 0, tx.SignDigest(bodyA, nextRootFor("bob-seed", 0)))
+	claimB := claimTx("bob-seed", 0, tx.SignDigest(bodyB, nextRootFor("bob-seed", 0)))
+	if !bytes.Equal(claimA, claimB) {
+		t.Fatal("two claims for one sequence differ; the claim key would leak")
+	}
+
+	// Whichever body wins, the settle is authorised by its own signature, so
+	// the second claim changes nothing on-chain.
+	if resp := apply(t, app, claimB); resp.TxResults[0].Code != 0 {
+		t.Fatalf("claim code = %d, want 0", resp.TxResults[0].Code)
+	}
+	if resp := apply(t, app, settleTx("bob-seed", 0, bodyB.Transfers, 0)); resp.TxResults[0].Code != 0 {
+		t.Fatalf("settle code = %d, want 0 (the claim is a reservation, not a commitment)", resp.TxResults[0].Code)
 	}
 }
 

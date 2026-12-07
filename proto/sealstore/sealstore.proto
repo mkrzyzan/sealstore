@@ -30,15 +30,15 @@ message Payment {
 // region [0, ClaimRegion) of the tree, so an attacker (who does not hold the
 // wallet seed) cannot forge them and thus cannot spam or DoS the account.
 //
-// `seq` is the sequence being reserved, `commitment` binds the exact settle
-// message that may use it (the payment/rotation digest), so a claimed index
-// cannot later be redirected to a different message. `sig` is made by the key
-// at claim leaf `seq % ClaimRegion`; `auth_path` proves that leaf's WOTS+
-// root is committed to by the stored tree root.
+// The claim signs `(from, seq)` and nothing else: two concurrent senders
+// sharing a seed therefore produce byte-identical claims, so the claim key is
+// never leaked by a race. `sig` is made by the key at claim leaf
+// `seq % ClaimRegion`; `auth_path` proves that leaf's WOTS+ root is committed
+// to by the stored tree root. The settle's own signature is the authorisation.
 message ClaimSeq {
   bytes from = 1;
   uint64 seq = 2;        // the sequence being reserved (= the account's Seq)
-  bytes commitment = 3;  // digest of the settle message to be signed
+  bytes commitment = 3;  // DEPRECATED: unused; the claim signs (from, seq) only
   bytes sig = 4;
   repeated bytes auth_path = 5; // Merkle authentication path, bottom-up
 }
@@ -87,7 +87,7 @@ message RotateTreeTx {
 // may use that sequence.
 message Reservation {
   uint64 seq = 1;        // the reserved sequence
-  bytes commitment = 2;  // the settle digest bound to the reservation
+  bytes commitment = 2;  // DEPRECATED: unused; reservations carry only seq
 }
 
 // AccountState is the mutable on-chain state of one account, stored as the

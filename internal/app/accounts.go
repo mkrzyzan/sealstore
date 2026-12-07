@@ -92,17 +92,6 @@ func root32(p []byte) ([32]byte, error) {
 	return out, nil
 }
 
-// matchesCommitment reports whether the fixed-size digest equals the stored
-// reservation commitment (a 32-byte byte slice).
-func matchesCommitment(digest [32]byte, commitment []byte) bool {
-	if len(commitment) != 32 {
-		return false
-	}
-	var stored [32]byte
-	copy(stored[:], commitment)
-	return digest == stored
-}
-
 // validateTreeRoot checks a next_tree_root carried in a transaction is exactly
 // a 32-byte sha256 digest (a tree root).
 func validateTreeRoot(root []byte) error {
@@ -184,9 +173,13 @@ func (m *SealStoreApp) applyGenesis(appState []byte) error {
 // [0, ClaimSize), so an attacker who does not hold the wallet seed cannot forge
 // one, which prevents spam and DoS. The chain grants each sequence to exactly
 // one claim: it requires seq == state.Seq and no outstanding reservation, then
-// records Pending{seq, commitment}. The commitment binds the exact settle
-// message that may use the sequence, so a claimed index cannot later be
-// redirected to a different message.
+// records Pending{seq}.
+//
+// The claim signs (account, sequence) only, never the settle message. Two
+// concurrent senders sharing a seed therefore produce byte-identical claim
+// signatures — nothing to cross-reference, so the claim key cannot be recovered
+// (tx.ClaimDigest). The chain still applies exactly one settle per sequence,
+// and the settle's own signature is what authorises the funds.
 func (m *SealStoreApp) processClaimSeq(c *tx.ClaimSeq) error {
 	acct := c.From
 	if _, err := tx.ParseAddress(acct); err != nil {
@@ -205,14 +198,13 @@ func (m *SealStoreApp) processClaimSeq(c *tx.ClaimSeq) error {
 	if c.Seq != state.Seq {
 		return errors.New("claim: sequence out of order or replay")
 	}
-	if err := validateTreeRoot(c.Commitment); err != nil {
-		return errors.New("claim: commitment must be 32 bytes")
-	}
 
 	// Authorisation: the WOTS+ signature reconstructs the claim leaf's root,
-	// whose Merkle auth path must lead to the stored tree root P.
+	// whose Merkle auth path must lead to the stored tree root P. The digest
+	// covers only (account, sequence) — see tx.ClaimDigest for why binding the
+	// settle message here would leak the claim key to a concurrent sender.
 	params := tx.DefaultParams()
-	digest := tx.ClaimDigest(acct, c.Seq, c.Commitment)
+	digest := tx.ClaimDigest(acct, c.Seq)
 	leafRoot, ok := params.WOTSPublicKey(digest, c.Sig)
 	if !ok {
 		return errors.New("claim: WOTS+ signature has wrong length")
@@ -225,7 +217,7 @@ func (m *SealStoreApp) processClaimSeq(c *tx.ClaimSeq) error {
 		return errors.New("claim: WOTS+ signature does not verify against the tree root")
 	}
 
-	state.Pending = &sealstore.Reservation{Seq: c.Seq, Commitment: c.Commitment}
+	state.Pending = &sealstore.Reservation{Seq: c.Seq}
 	val, err := marshalAccount(state)
 	if err != nil {
 		return err
@@ -260,17 +252,14 @@ func (m *SealStoreApp) processSignPayment(s *tx.SignPaymentTx) error {
 		return errors.New("sign: account does not exist")
 	}
 
-	// A critical tx must settle an outstanding claim for exactly its seq, and
-	// the signed digest must match the commitment bound by that claim. Without
-	// this, a claimed sequence could be redirected to a different message.
+	// A critical tx must settle an outstanding claim for exactly its seq. The
+	// claim reserves the sequence; the WOTS+ signature below is the
+	// authorisation, so nothing else needs to bind the two messages together.
 	if state.Pending == nil {
 		return errors.New("sign: no outstanding claim for this sequence")
 	}
 	if state.Pending.Seq != s.Body.Seq {
 		return errors.New("sign: sequence was not claimed, or out of order")
-	}
-	if !matchesCommitment(tx.SignDigest(s.Body, s.NextTreeRoot), state.Pending.Commitment) {
-		return errors.New("sign: message does not match the claimed commitment")
 	}
 
 	params := tx.DefaultParams()
@@ -361,16 +350,12 @@ func (m *SealStoreApp) processRotateTree(r *tx.RotateTreeTx) error {
 		return errors.New("rotate: account does not exist")
 	}
 
-	// A critical tx must settle an outstanding claim for exactly its seq, and
-	// the signed digest must match the commitment bound by that claim.
+	// A critical tx must settle an outstanding claim for exactly its seq.
 	if state.Pending == nil {
 		return errors.New("rotate: no outstanding claim for this sequence")
 	}
 	if state.Pending.Seq != r.Body.Seq {
 		return errors.New("rotate: sequence was not claimed, or out of order")
-	}
-	if !matchesCommitment(tx.RotateDigest(r.Body), state.Pending.Commitment) {
-		return errors.New("rotate: message does not match the claimed commitment")
 	}
 	if err := validateTreeRoot(r.Body.NextTreeRoot); err != nil {
 		return err

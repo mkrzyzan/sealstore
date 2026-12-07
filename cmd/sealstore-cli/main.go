@@ -388,13 +388,12 @@ func (c *Cli) claimAndSettle(w *wallet, seq uint64, commitment [32]byte,
 	from := []byte(w.address())
 
 	// Phase 1: claim the sequence.
-	claimDigest := tx.ClaimDigest(from, seq, commitment[:])
+	claimDigest := tx.ClaimDigest(from, seq)
 	claim := &tx.ClaimSeq{
-		From:       from,
-		Seq:        seq,
-		Commitment: commitment[:],
-		Sig:        params.WOTSSign([]byte(w.Seed), params.ClaimKeyIndex(seq), claimDigest),
-		AuthPath:   authPathBytes(params.WOTSTreeAuthPath([]byte(w.Seed), params.TreeOf(seq), params.ClaimLeaf(seq))),
+		From:     from,
+		Seq:      seq,
+		Sig:      params.WOTSSign([]byte(w.Seed), params.ClaimKeyIndex(seq), claimDigest),
+		AuthPath: authPathBytes(params.WOTSTreeAuthPath([]byte(w.Seed), params.TreeOf(seq), params.ClaimLeaf(seq))),
 	}
 	claimRaw, err := tx.EncodeClaimSeq(claim)
 	if err != nil {

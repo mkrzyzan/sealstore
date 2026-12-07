@@ -111,22 +111,25 @@ func RotateDigest(b *RotateTreeBody) [32]byte {
 	return sha256.Sum256(body)
 }
 
-// ClaimDigest is the message a ClaimSeq signature signs: the account, the
-// sequence being reserved, and the commitment to the settle message. Binding
-// all three lets a single claim authorise exactly one settle for exactly one
-// account, so a claimed sequence cannot be redirected to a different message.
-// The claim uses a relaxed (claim-region) WOTS key, but it is still
-// authenticated: only the seed holder can produce it, so an attacker cannot
-// forge claims to spam or DoS the account.
-func ClaimDigest(from []byte, seq uint64, commitment []byte) [32]byte {
-	buf := make([]byte, 0, len(from)+8+len(commitment))
+// ClaimDigest is the message a ClaimSeq signature signs: the account and the
+// sequence being reserved — and deliberately nothing else.
+//
+// It does not bind the settle message. That is a security property, not an
+// omission: WOTS+ signing is deterministic in (seed, key index, digest), so two
+// concurrent senders sharing a seed who claim the same sequence produce
+// byte-identical signatures. Nothing cross-references, so the claim key cannot
+// be recovered the way two different signatures under one one-time key would
+// allow. Binding a commitment here would make the two claims differ and leak
+// the claim key to anyone watching the mempool; the settle's own signature is
+// the authorisation, so the commitment was doing no work.
+func ClaimDigest(from []byte, seq uint64) [32]byte {
+	buf := make([]byte, 0, len(from)+8)
 	buf = append(buf, from...)
 	var sb [8]byte
 	for i := 0; i < 8; i++ {
 		sb[i] = byte(seq >> (8 * i))
 	}
 	buf = append(buf, sb[:]...)
-	buf = append(buf, commitment...)
 	return sha256.Sum256(buf)
 }
 
