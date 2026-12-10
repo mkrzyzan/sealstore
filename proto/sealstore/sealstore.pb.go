@@ -155,16 +155,16 @@ func (x *Payment) GetFee() uint64 {
 // region [0, ClaimRegion) of the tree, so an attacker (who does not hold the
 // wallet seed) cannot forge them and thus cannot spam or DoS the account.
 //
-// `seq` is the sequence being reserved, `commitment` binds the exact settle
-// message that may use it (the payment/rotation digest), so a claimed index
-// cannot later be redirected to a different message. `sig` is made by the key
-// at claim leaf `seq % ClaimRegion`; `auth_path` proves that leaf's WOTS+
-// root is committed to by the stored tree root.
+// The claim signs `(from, seq)` and nothing else: two concurrent senders
+// sharing a seed therefore produce byte-identical claims, so the claim key is
+// never leaked by a race. `sig` is made by the key at claim leaf
+// `seq % ClaimRegion`; `auth_path` proves that leaf's WOTS+ root is committed
+// to by the stored tree root. The settle's own signature is the authorisation.
 type ClaimSeq struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	From          []byte                 `protobuf:"bytes,1,opt,name=from,proto3" json:"from,omitempty"`
 	Seq           uint64                 `protobuf:"varint,2,opt,name=seq,proto3" json:"seq,omitempty"`              // the sequence being reserved (= the account's Seq)
-	Commitment    []byte                 `protobuf:"bytes,3,opt,name=commitment,proto3" json:"commitment,omitempty"` // digest of the settle message to be signed
+	Commitment    []byte                 `protobuf:"bytes,3,opt,name=commitment,proto3" json:"commitment,omitempty"` // DEPRECATED: unused; the claim signs (from, seq) only
 	Sig           []byte                 `protobuf:"bytes,4,opt,name=sig,proto3" json:"sig,omitempty"`
 	AuthPath      [][]byte               `protobuf:"bytes,5,rep,name=auth_path,json=authPath,proto3" json:"auth_path,omitempty"` // Merkle authentication path, bottom-up
 	unknownFields protoimpl.UnknownFields
@@ -449,8 +449,9 @@ func (x *RotateTreeTx) GetAuthPath() [][]byte {
 // may use that sequence.
 type Reservation struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Seq           uint64                 `protobuf:"varint,1,opt,name=seq,proto3" json:"seq,omitempty"`              // the reserved sequence
-	Commitment    []byte                 `protobuf:"bytes,2,opt,name=commitment,proto3" json:"commitment,omitempty"` // the settle digest bound to the reservation
+	Seq           uint64                 `protobuf:"varint,1,opt,name=seq,proto3" json:"seq,omitempty"`                                       // the reserved sequence
+	Commitment    []byte                 `protobuf:"bytes,2,opt,name=commitment,proto3" json:"commitment,omitempty"`                          // DEPRECATED: unused; reservations carry only seq
+	ExpiryHeight  uint64                 `protobuf:"varint,3,opt,name=expiry_height,json=expiryHeight,proto3" json:"expiry_height,omitempty"` // block height after which the claim lapses
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -497,6 +498,13 @@ func (x *Reservation) GetCommitment() []byte {
 		return x.Commitment
 	}
 	return nil
+}
+
+func (x *Reservation) GetExpiryHeight() uint64 {
+	if x != nil {
+		return x.ExpiryHeight
+	}
+	return 0
 }
 
 // AccountState is the mutable on-chain state of one account, stored as the
@@ -702,12 +710,13 @@ const file_proto_sealstore_sealstore_proto_rawDesc = "" +
 	"\fRotateTreeTx\x12-\n" +
 	"\x04body\x18\x01 \x01(\v2\x19.sealstore.RotateTreeBodyR\x04body\x12\x10\n" +
 	"\x03sig\x18\x02 \x01(\fR\x03sig\x12\x1b\n" +
-	"\tauth_path\x18\x03 \x03(\fR\bauthPath\"?\n" +
+	"\tauth_path\x18\x03 \x03(\fR\bauthPath\"d\n" +
 	"\vReservation\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x04R\x03seq\x12\x1e\n" +
 	"\n" +
 	"commitment\x18\x02 \x01(\fR\n" +
-	"commitment\"z\n" +
+	"commitment\x12#\n" +
+	"\rexpiry_height\x18\x03 \x01(\x04R\fexpiryHeight\"z\n" +
 	"\fAccountState\x12\x18\n" +
 	"\abalance\x18\x01 \x01(\x04R\abalance\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x04R\x03seq\x12\f\n" +
@@ -718,7 +727,7 @@ const file_proto_sealstore_sealstore_proto_rawDesc = "" +
 	"\vrotate_tree\x18\x02 \x01(\v2\x17.sealstore.RotateTreeTxH\x00R\n" +
 	"rotateTree\x122\n" +
 	"\tclaim_seq\x18\x03 \x01(\v2\x13.sealstore.ClaimSeqH\x00R\bclaimSeqB\t\n" +
-	"\apayloadB\x1bZ\x19sealstore/proto/sealstoreb\x06proto3"
+	"\apayloadB/Z-github.com/mkrzyzan/sealstore/proto/sealstoreb\x06proto3"
 
 var (
 	file_proto_sealstore_sealstore_proto_rawDescOnce sync.Once

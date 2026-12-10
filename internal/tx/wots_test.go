@@ -25,14 +25,14 @@ func TestParamsDefaults(t *testing.T) {
 	if p.numChains() != 34 {
 		t.Errorf("numChains = %d, want 34", p.numChains())
 	}
-	if p.HashLen != 16 {
-		t.Errorf("HashLen = %d, want 16", p.HashLen)
+	if p.HashLen != 24 {
+		t.Errorf("HashLen = %d, want 24", p.HashLen)
 	}
 	if p.DigestLen != 32 {
 		t.Errorf("DigestLen = %d, want 32", p.DigestLen)
 	}
-	if p.SigLen() != 34*16 {
-		t.Errorf("SigLen = %d, want %d", p.SigLen(), 34*16)
+	if p.SigLen() != 34*24 {
+		t.Errorf("SigLen = %d, want %d", p.SigLen(), 34*24)
 	}
 	if p.TreeSize != 256 {
 		t.Errorf("TreeSize = %d, want 256", p.TreeSize)
@@ -302,13 +302,17 @@ func TestChunkValuesCoverAll(t *testing.T) {
 	}
 }
 
-// TestWOTSPlusInternalHashHalfDigest asserts the design split: the internal
-// chain output is half the digest length, and each chain value in the signature
-// is n bytes. This is what halves the signature versus 32-byte chains.
-func TestWOTSPlusInternalHashHalfDigest(t *testing.T) {
+// TestWOTSPlusChainValueLen asserts each signature chunk is n bytes and that
+// the signature is exactly numChains*n. The digest stays 32 bytes because it
+// needs collision resistance while the chain needs only one-wayness: at n = 24
+// each step keeps 192-bit classical / 96-bit Grover preimage security.
+func TestWOTSPlusChainValueLen(t *testing.T) {
 	p := DefaultParams()
-	if p.HashLen*2 != p.DigestLen {
-		t.Fatalf("HashLen=%d should be half of DigestLen=%d", p.HashLen, p.DigestLen)
+	if p.SigLen() != p.numChains()*p.HashLen {
+		t.Fatalf("SigLen=%d != numChains(%d)*HashLen(%d)", p.SigLen(), p.numChains(), p.HashLen)
+	}
+	if p.HashLen*8 < 192 {
+		t.Fatalf("HashLen=%d gives %d-bit chain security, want >=192", p.HashLen, p.HashLen*8)
 	}
 	sig := p.WOTSSign([]byte("seed"), 0, [32]byte{3})
 	for j := 0; j < p.numChains(); j++ {

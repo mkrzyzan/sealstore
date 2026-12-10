@@ -86,8 +86,9 @@ message RotateTreeTx {
 // between the claim and its settle. While present, no other claim or settle
 // may use that sequence.
 message Reservation {
-  uint64 seq = 1;        // the reserved sequence
-  bytes commitment = 2;  // DEPRECATED: unused; reservations carry only seq
+  uint64 seq = 1;           // the reserved sequence
+  bytes commitment = 2;     // DEPRECATED: unused; reservations carry only seq
+  uint64 expiry_height = 3; // block height after which the claim lapses
 }
 
 // AccountState is the mutable on-chain state of one account, stored as the

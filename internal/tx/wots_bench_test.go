@@ -88,10 +88,10 @@ func TestWireSizes(t *testing.T) {
 	if len(sig) != sigLen {
 		t.Errorf("signature length mismatch: got %d, want %d", len(sig), sigLen)
 	}
-	if sigLen != 544 {
-		t.Errorf("signature length changed: got %d, want 544", sigLen)
+	if sigLen != 816 {
+		t.Errorf("signature length changed: got %d, want 816", sigLen)
 	}
-	if txBytes != 800 {
-		t.Errorf("settle footprint changed: got %d, want 800", txBytes)
+	if txBytes != 1072 {
+		t.Errorf("settle footprint changed: got %d, want 1072", txBytes)
 	}
 }

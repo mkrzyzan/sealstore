@@ -29,19 +29,21 @@ import (
 //
 //   - DigestLen: the signed message digest (always 32 bytes, sha256). It needs
 //     collision resistance, so it stays 256-bit even though the chains shrink.
-//   - HashLen: the WOTS+ internal chain output length `n` (default 16 bytes).
-//     The chain only needs one-wayness, so `n` can be half the digest. Because
-//     each step is keyed and masked, the smaller `n` does not weaken the scheme
-//     the way it would in classic WOTS.
+//   - HashLen: the WOTS+ internal chain output length `n` (default 24 bytes).
+//     The chain needs only one-wayness, not collision resistance, so `n` is
+//     smaller than the digest: 24-byte chains retain 192-bit classical and
+//     96-bit Grover preimage resistance, matching the intended security level
+//     of the address format. The digest stays 32 bytes because it does need
+//     collision resistance.
 //
 // Parameters are tunable so the signature size and chunking can be
-// experimented with later; the defaults sign 32-byte digests over 16-byte
+// experimented with later; the defaults sign 32-byte digests over 24-byte
 // chains in 8-bit chunks.
 
 // Params are the WOTS parameters. Zero value is unusable; use DefaultParams.
 type Params struct {
 	DigestLen int  // message digest length in bytes (32, sha256)
-	HashLen   int  // WOTS+ internal chain output length, n (16)
+	HashLen   int  // WOTS+ internal chain output length, n (24)
 	ChunkBits uint // bits per message chunk (8)
 
 	// TreeSize is the number of WOTS+ roots packed into one Merkle tree
@@ -59,11 +61,12 @@ type Params struct {
 }
 
 // DefaultParams returns the standard parameters: a sha256 digest split into
-// 8-bit chunks over 16-byte WOTS+ chains, giving 32 message chunks plus a
+// 8-bit chunks over 24-byte WOTS+ chains, giving 32 message chunks plus a
 // 2-chunk checksum, packed 256 per Merkle tree with a 128/128 claim/transaction
-// split.
+// split. A signature is 34*24 = 816 bytes; the tree root, and therefore the
+// address, stays 32 bytes.
 func DefaultParams() Params {
-	return Params{DigestLen: 32, HashLen: 16, ChunkBits: 8, TreeSize: 256, ClaimSize: 128}
+	return Params{DigestLen: 32, HashLen: 24, ChunkBits: 8, TreeSize: 256, ClaimSize: 128}
 }
 
 // Base is the number of distinct chunk values (2^ChunkBits).
