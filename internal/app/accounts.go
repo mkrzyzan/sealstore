@@ -192,11 +192,15 @@ func (m *SealStoreApp) processClaimSeq(c *tx.ClaimSeq) error {
 	if state == nil {
 		return errors.New("claim: account does not exist")
 	}
-	if state.Pending != nil {
-		return errors.New("claim: sequence already reserved")
-	}
 	if c.Seq != state.Seq {
 		return errors.New("claim: sequence out of order or replay")
+	}
+	// A reservation lapses after claimTTL blocks, so an abandoned claim can no
+	// longer brick the account. Re-claiming is safe precisely because the claim
+	// signature covers only (account, seq): the owner re-issues a byte-identical
+	// signature and reveals nothing new, and only the settle key can move funds.
+	if state.Pending != nil && !m.claimExpired(state.Pending) {
+		return errors.New("claim: sequence already reserved")
 	}
 
 	// Authorisation: the WOTS+ signature reconstructs the claim leaf's root,
@@ -217,7 +221,10 @@ func (m *SealStoreApp) processClaimSeq(c *tx.ClaimSeq) error {
 		return errors.New("claim: WOTS+ signature does not verify against the tree root")
 	}
 
-	state.Pending = &sealstore.Reservation{Seq: c.Seq}
+	state.Pending = &sealstore.Reservation{
+		Seq:          c.Seq,
+		ExpiryHeight: uint64(m.height) + uint64(m.claimTTL),
+	}
 	val, err := marshalAccount(state)
 	if err != nil {
 		return err
@@ -260,6 +267,9 @@ func (m *SealStoreApp) processSignPayment(s *tx.SignPaymentTx) error {
 	}
 	if state.Pending.Seq != s.Body.Seq {
 		return errors.New("sign: sequence was not claimed, or out of order")
+	}
+	if m.claimExpired(state.Pending) {
+		return errors.New("sign: claim has expired; re-claim the sequence")
 	}
 
 	params := tx.DefaultParams()
@@ -356,6 +366,9 @@ func (m *SealStoreApp) processRotateTree(r *tx.RotateTreeTx) error {
 	}
 	if state.Pending.Seq != r.Body.Seq {
 		return errors.New("rotate: sequence was not claimed, or out of order")
+	}
+	if m.claimExpired(state.Pending) {
+		return errors.New("rotate: claim has expired; re-claim the sequence")
 	}
 	if err := validateTreeRoot(r.Body.NextTreeRoot); err != nil {
 		return err

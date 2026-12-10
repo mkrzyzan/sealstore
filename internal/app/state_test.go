@@ -812,3 +812,157 @@ func TestRotateTreeWrongSignatureRejected(t *testing.T) {
 		t.Fatal("rotation signed by the wrong region accepted, want rejection")
 	}
 }
+
+// ---- state root / Info ----
+
+func infoOf(t *testing.T, app *SealStoreApp) *abcitypes.ResponseInfo {
+	t.Helper()
+	info, err := app.Info(context.Background(), &abcitypes.RequestInfo{})
+	if err != nil {
+		t.Fatalf("Info: %v", err)
+	}
+	return info
+}
+
+// applyAt runs one block at an explicit consensus height (claim expiry is
+// measured in heights, so tests must control them).
+func applyAt(t *testing.T, app *SealStoreApp, height int64, txs ...[]byte) *abcitypes.ResponseFinalizeBlock {
+	t.Helper()
+	resp, err := app.FinalizeBlock(context.Background(), &abcitypes.RequestFinalizeBlock{Height: height, Txs: txs})
+	if err != nil {
+		t.Fatalf("FinalizeBlock at height %d: %v", height, err)
+	}
+	if _, err := app.Commit(context.Background(), &abcitypes.RequestCommit{}); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	return resp
+}
+
+// TestInfoReportsCommittedStateRoot asserts Info stops returning an empty
+// response and instead reports a real 32-byte root plus the block height.
+func TestInfoReportsCommittedStateRoot(t *testing.T) {
+	app := newTestApp(t)
+	alice, bob := addrFor("alice-seed"), addrFor("bob-seed")
+
+	if info := infoOf(t, app); len(info.LastBlockAppHash) != 0 || info.LastBlockHeight != 0 {
+		t.Errorf("fresh app reports hash=%x height=%d, want empty/0", info.LastBlockAppHash, info.LastBlockHeight)
+	}
+
+	initChain(t, app, genesisFor(alice, 1000000, bob, 5))
+
+	info := infoOf(t, app)
+	if len(info.LastBlockAppHash) != 32 {
+		t.Fatalf("app hash len = %d, want 32", len(info.LastBlockAppHash))
+	}
+	if info.LastBlockHeight != 1 {
+		t.Errorf("height = %d, want 1 after genesis", info.LastBlockHeight)
+	}
+
+	// An empty block still advances the height and leaves the root alone.
+	apply(t, app)
+	if info := infoOf(t, app); info.LastBlockHeight != 2 {
+		t.Errorf("height = %d, want 2 after an empty block", info.LastBlockHeight)
+	}
+}
+
+// TestStateRootIsDeterministic asserts two nodes with identical histories
+// compute byte-identical roots -- what CometBFT's AppHash comparison relies on.
+func TestStateRootIsDeterministic(t *testing.T) {
+	alice, bob := addrFor("alice-seed"), addrFor("bob-seed")
+	pay := func() [][]byte {
+		return sendTxs("alice-seed", 0, []*tx.Transfer{{To: []byte(bob), Amount: 10}}, 1)
+	}
+
+	first := newTestApp(t)
+	initChain(t, first, genesisFor(alice, 1000000, bob, 5))
+	apply(t, first, pay()...)
+
+	second := newTestApp(t)
+	initChain(t, second, genesisFor(alice, 1000000, bob, 5))
+	apply(t, second, pay()...)
+
+	x, y := infoOf(t, first), infoOf(t, second)
+	if !bytes.Equal(x.LastBlockAppHash, y.LastBlockAppHash) {
+		t.Fatalf("identical histories disagree: %x vs %x", x.LastBlockAppHash, y.LastBlockAppHash)
+	}
+	if x.LastBlockHeight != y.LastBlockHeight {
+		t.Fatalf("heights disagree: %d vs %d", x.LastBlockHeight, y.LastBlockHeight)
+	}
+}
+
+// TestStateRootChangesOnPayment asserts the root tracks state: if moving funds
+// left it unchanged, it would prove nothing.
+func TestStateRootChangesOnPayment(t *testing.T) {
+	app := newTestApp(t)
+	alice, bob := addrFor("alice-seed"), addrFor("bob-seed")
+	initChain(t, app, genesisFor(alice, 1000000, bob, 5))
+
+	before := infoOf(t, app).LastBlockAppHash
+	apply(t, app, sendTxs("alice-seed", 0, []*tx.Transfer{{To: []byte(bob), Amount: 10}}, 1)...)
+	after := infoOf(t, app).LastBlockAppHash
+	if bytes.Equal(before, after) {
+		t.Fatalf("state root unchanged after a payment: %x", after)
+	}
+}
+
+// ---- claim expiry ----
+
+// TestClaimExpiryUnbricksAccount is the liveness property: a claim that is
+// never settled must not lock the account forever. After the TTL the owner can
+// re-claim and settle.
+func TestClaimExpiryUnbricksAccount(t *testing.T) {
+	app := newTestApp(t)
+	app.claimTTL = 5
+	alice, bob := addrFor("alice-seed"), addrFor("bob-seed")
+	initChain(t, app, genesisFor(alice, 1000000, bob, 5))
+
+	transfers := []*tx.Transfer{{To: []byte(bob), Amount: 10}}
+	commitment := tx.SignDigest(paymentBody("alice-seed", 0, transfers, 1), nextRootFor("alice-seed", 0))
+
+	// Claim at height 10 -- reservation expires at 15.
+	resp := applyAt(t, app, 10, claimTx("alice-seed", 0, commitment))
+	if resp.TxResults[0].Code != 0 {
+		t.Fatalf("claim rejected at height 10: code %d", resp.TxResults[0].Code)
+	}
+
+	// Settling at 16 (past expiry) must be refused.
+	resp = applyAt(t, app, 16, settleTx("alice-seed", 0, transfers, 1))
+	if resp.TxResults[0].Code == 0 {
+		t.Fatal("settle accepted after the claim expired")
+	}
+
+	// Re-claim, then settle, in one block: the account is usable again.
+	resp = applyAt(t, app, 17,
+		claimTx("alice-seed", 0, commitment),
+		settleTx("alice-seed", 0, transfers, 1))
+	for i, r := range resp.TxResults {
+		if r.Code != 0 {
+			t.Fatalf("tx %d rejected after re-claim: code %d", i, r.Code)
+		}
+	}
+
+	if got := accountState(t, app, alice); got.Balance != 1000000-11 {
+		t.Errorf("alice balance = %d, want %d", got.Balance, 1000000-11)
+	}
+	if got := accountState(t, app, bob); got.Balance != 5+10 {
+		t.Errorf("bob balance = %d, want %d", got.Balance, 5+10)
+	}
+}
+
+// TestLiveClaimCannotBeReclaimed asserts expiry did not weaken the original
+// rule: while the reservation is live, a second claim is still rejected.
+func TestLiveClaimCannotBeReclaimed(t *testing.T) {
+	app := newTestApp(t)
+	app.claimTTL = 100
+	alice, bob := addrFor("alice-seed"), addrFor("bob-seed")
+	initChain(t, app, genesisFor(alice, 1000000, bob, 5))
+
+	transfers := []*tx.Transfer{{To: []byte(bob), Amount: 10}}
+	commitment := tx.SignDigest(paymentBody("alice-seed", 0, transfers, 1), nextRootFor("alice-seed", 0))
+
+	applyAt(t, app, 10, claimTx("alice-seed", 0, commitment))
+	resp := applyAt(t, app, 11, claimTx("alice-seed", 0, commitment))
+	if resp.TxResults[0].Code == 0 {
+		t.Fatal("a live claim was re-claimed")
+	}
+}
