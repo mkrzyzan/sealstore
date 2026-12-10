@@ -154,6 +154,46 @@ Mitigations, in order: keep exactly one live wallet per account; or bind the
 settle to the claim height (`Pending{seq, claim_height}`) so a settle signed
 against an older claim can never coexist with a newer one.
 
+## Open issue — a claim carries no identity, so two instances can both think they won
+
+The claim is deliberately unattributable: it signs `(from, seq)` and nothing
+else, so two wallets sharing a seed emit byte-identical claims and neither can
+leak the claim key. That property is what makes the scheme safe under races, and
+it is also what makes the winner undecidable **from committed state**: only one
+claim can be in a block, but both wallets observe the same code 0 for that
+identical transaction, so both are entitled to believe the reservation is theirs.
+
+Committed-state synchronisation does not help here. The information needed to
+break the tie — which client claimed — was destroyed on purpose, so no amount of
+re-reading the chain recovers it.
+
+Consequences today: if an account is driven by two live wallets, both may sign a
+settle with different bodies at transaction key `128 + (seq % 128)`. One settle
+is applied, one is rejected, and both signatures are public: the key leaks.
+
+### Proposed fix: per-instance claim keys
+
+Derive the claim key from `(seq, instance)` rather than `seq` alone:
+
+- wallet A signs with claim leaf `claimLeaf(seq, A)`, wallet B with
+  `claimLeaf(seq, B)` — different one-time keys, so different signatures leak
+  nothing
+- `processClaimSeq` accepts one and records `Pending{seq, claim_leaf, expiry}`
+- after the block commits, each wallet checks whether the stored
+  `claim_leaf` equals the one it signed with; if not, it aborts without ever
+  touching the transaction-region key
+- the winner proceeds to settle
+
+This makes the winner decidable from committed state alone, and it keeps the
+one-signature-per-key invariant. It costs claim-region space (leaves shared among
+instances instead of one per sequence) and is another hard fork.
+
+### Stopgap until then
+
+Treat the wallet as a stateful signer: one live instance per account, with a
+local lease, and never re-sign a different settle body for a sequence already
+signed. This is the same discipline XMSS and LMS require, for the same reason.
+
 ## Accepted limitations
 
 - **Master-seed compromise is out of scope** — `S` must be protected
