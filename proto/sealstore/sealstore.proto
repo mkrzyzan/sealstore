@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package sealstore;
 
-option go_package = "sealstore/proto/sealstore";
+option go_package = "github.com/mkrzyzan/sealstore/proto/sealstore";
 
 // Transfer is one credit leg of a payment body: pay `amount` to the payee
 // account at address `to` (64 lowercase hex chars).

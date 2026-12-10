@@ -22,7 +22,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"sealstore/proto/sealstore"
+	"github.com/mkrzyzan/sealstore/proto/sealstore"
 )
 
 // Transfer, Payment, SignPaymentTx, RotateTreeBody, RotateTreeTx and ClaimSeq

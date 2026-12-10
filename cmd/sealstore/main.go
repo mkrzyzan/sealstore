@@ -13,7 +13,7 @@ import (
 	cmtlog "github.com/cometbft/cometbft/libs/log"
 	"github.com/dgraph-io/badger/v3"
 
-	"sealstore/internal/app"
+	"github.com/mkrzyzan/sealstore/internal/app"
 )
 
 // ----------------- main app ------------------

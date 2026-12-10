@@ -23,9 +23,9 @@ import (
 
 	abcitypes "github.com/cometbft/cometbft/abci/types"
 
-	"sealstore/internal/app"
-	"sealstore/internal/tx"
-	"sealstore/proto/sealstore"
+	"github.com/mkrzyzan/sealstore/internal/app"
+	"github.com/mkrzyzan/sealstore/internal/tx"
+	"github.com/mkrzyzan/sealstore/proto/sealstore"
 )
 
 func main() {

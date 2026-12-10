@@ -12,7 +12,7 @@ import (
 	"github.com/dgraph-io/badger/v3"
 	"google.golang.org/protobuf/proto"
 
-	"sealstore/internal/tx"
+	"github.com/mkrzyzan/sealstore/internal/tx"
 )
 
 // newTestApp opens an in-memory Badger instance so tests touch no filesystem.

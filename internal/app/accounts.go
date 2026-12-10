@@ -11,8 +11,8 @@ import (
 	"github.com/dgraph-io/badger/v3"
 	"google.golang.org/protobuf/proto"
 
-	"sealstore/internal/tx"
-	"sealstore/proto/sealstore"
+	"github.com/mkrzyzan/sealstore/internal/tx"
+	"github.com/mkrzyzan/sealstore/proto/sealstore"
 )
 
 // hash returns the sha256 digest of b — the generic chain primitive.

@@ -8,7 +8,7 @@ import (
 	abcitypes "github.com/cometbft/cometbft/abci/types"
 	"github.com/dgraph-io/badger/v3"
 
-	"sealstore/internal/tx"
+	"github.com/mkrzyzan/sealstore/internal/tx"
 )
 
 type SealStoreApp struct {

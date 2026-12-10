@@ -40,8 +40,8 @@ import (
 	"github.com/cometbft/cometbft/types"
 	"google.golang.org/protobuf/proto"
 
-	"sealstore/internal/tx"
-	"sealstore/proto/sealstore"
+	"github.com/mkrzyzan/sealstore/internal/tx"
+	"github.com/mkrzyzan/sealstore/proto/sealstore"
 )
 
 func main() {

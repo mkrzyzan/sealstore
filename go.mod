@@ -1,4 +1,4 @@
-module sealstore
+module github.com/mkrzyzan/sealstore
 
 go 1.25.0
 
