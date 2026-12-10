@@ -188,11 +188,26 @@ This makes the winner decidable from committed state alone, and it keeps the
 one-signature-per-key invariant. It costs claim-region space (leaves shared among
 instances instead of one per sequence) and is another hard fork.
 
-### Stopgap until then
+### Why this cannot be fixed on-chain
 
-Treat the wallet as a stateful signer: one live instance per account, with a
-local lease, and never re-sign a different settle body for a sequence already
-signed. This is the same discipline XMSS and LMS require, for the same reason.
+Consensus only observes signatures that reach it. A settle signed by a second
+instance and then rejected — or never broadcast — is invisible to every
+validator, so no rule in `FinalizeBlock` can prevent it. Prevention therefore
+has exactly two homes: the signer, or a signature scheme that tolerates reuse.
+
+The signer side is implemented: `lockWallet` takes an exclusive `flock` on the
+wallet, so a second process refuses to start, and `recordSettle` keeps a local
+ledger of the digest signed per sequence, so a retry with a different body is
+refused rather than signed. Both live in `cmd/sealstore-cli/` and are tested. It
+is the same discipline XMSS and LMS require, for the same reason.
+
+What this does not cover is a copy of the seed file on a second machine. That is
+structural, not advisory: one account per device gives every key exactly one
+holder, and costs a sentence of UX instead of a protocol redesign.
+
+The alternative — replacing the settle with a stateless or few-time hash-based
+signature — removes the hazard entirely, at roughly 10× the signature size, and
+deletes the claim phase along with it.
 
 ## Accepted limitations
 

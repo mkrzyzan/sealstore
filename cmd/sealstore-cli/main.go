@@ -387,6 +387,18 @@ func (c *Cli) claimAndSettle(w *wallet, seq uint64, commitment [32]byte,
 	params := tx.DefaultParams()
 	from := []byte(w.address())
 
+	// One signer per wallet. Both checks are local: consensus cannot see a
+	// signature that was rejected or never broadcast, so the only place a
+	// second signature can be prevented is here.
+	release, err := lockWallet(w.address())
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := recordSettle(w.address(), seq, commitment); err != nil {
+		return err
+	}
+
 	// Phase 1: claim the sequence.
 	claimDigest := tx.ClaimDigest(from, seq)
 	claim := &tx.ClaimSeq{
