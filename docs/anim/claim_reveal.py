@@ -226,7 +226,7 @@ def scene_summary(d, t):
     text(d, (W / 2, 190), "One key. One message. Enforced by consensus.", 34, TEXT, True, "mm")
     for i, line in enumerate([
         "the chain, not the client, decides which key may sign",
-        "concurrent claims are byte-identical, so neither leaks",
+        "byte-identical claims: the loser aborts before signing",
         "an unsettled claim expires; it cannot brick the account",
     ]):
         if t > 0.10 + i * 0.16:

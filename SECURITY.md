@@ -113,6 +113,47 @@ What remains open: there is no explicit `CancelClaim` transaction, so recovery
 costs one extra claim transaction rather than an immediate cancel. That is a
 usability gap, not a liveness one.
 
+## How a wallet learns it won a sequence
+
+Two wallets sharing a seed emit byte-identical claims, so winning is decided by
+which copy the network saw first, and there are two independent guards:
+
+1. **Mempool dedupe (per node).** CometBFT's mempool hashes each tx and returns
+   `ErrTxInCache` ("tx already exists in cache") from `CheckTx` *before* the
+   ABCI app is called. The cache is an LRU of `mempool.cache_size` (10,000 by
+   default) with no TTL, so a duplicate is refused until it is evicted or the
+   node restarts.
+2. **Consensus (global).** When a duplicate does reach the app — a different
+   node, a restart, or an evicted cache entry — `processClaimSeq` rejects it
+   with "sequence already reserved", or "sequence out of order or replay" if the
+   sequence has since been settled.
+
+In both cases the client aborts before signing a settle, because
+`claimAndSettle` returns on the claim's error. That is the property that
+matters: **the loser never produces a settle signature**, and a settle
+signature is the only thing that could leak a one-time key.
+
+Two things this does *not* mean:
+
+- **A cache hit is not proof of losing.** A client retrying its own claim gets
+  the same `ErrTxInCache`. Treat the result as "abort", never as "I won".
+- **Dedupe is per node.** Two wallets broadcasting to different nodes both pass
+  their local `CheckTx`; only consensus stops the second. The app-level check is
+  therefore required, not redundant.
+
+### Residual risk: two live instances and the expiry window
+
+The one way to get two *different* settles signed for the same sequence is an
+account used by two live wallets where one goes quiet for longer than
+`DefaultClaimTTL`. The stale wallet re-claims after expiry and settles; the
+fresh wallet also claims and settles. Both bodies use transaction key
+`128 + (seq % 128)`, one is applied and one rejected — but both signatures were
+published, which is a one-time-key leak.
+
+Mitigations, in order: keep exactly one live wallet per account; or bind the
+settle to the claim height (`Pending{seq, claim_height}`) so a settle signed
+against an older claim can never coexist with a newer one.
+
 ## Accepted limitations
 
 - **Master-seed compromise is out of scope** — `S` must be protected
