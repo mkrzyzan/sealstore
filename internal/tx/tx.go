@@ -119,9 +119,10 @@ func RotateDigest(b *RotateTreeBody) [32]byte {
 // concurrent senders sharing a seed who claim the same sequence produce
 // byte-identical signatures. Nothing cross-references, so the claim key cannot
 // be recovered the way two different signatures under one one-time key would
-// allow. Binding a commitment here would make the two claims differ and leak
-// the claim key to anyone watching the mempool; the settle's own signature is
-// the authorisation, so the commitment was doing no work.
+// allow. Binding anything here would make the two claims differ and leak the
+// claim key to anyone watching the mempool; the settle's own signature is the
+// authorisation, which is why the old `commitment` field was removed rather
+// than kept unused.
 func ClaimDigest(from []byte, seq uint64) [32]byte {
 	buf := make([]byte, 0, len(from)+8)
 	buf = append(buf, from...)

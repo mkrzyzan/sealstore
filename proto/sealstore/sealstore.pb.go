@@ -163,10 +163,9 @@ func (x *Payment) GetFee() uint64 {
 type ClaimSeq struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	From          []byte                 `protobuf:"bytes,1,opt,name=from,proto3" json:"from,omitempty"`
-	Seq           uint64                 `protobuf:"varint,2,opt,name=seq,proto3" json:"seq,omitempty"`              // the sequence being reserved (= the account's Seq)
-	Commitment    []byte                 `protobuf:"bytes,3,opt,name=commitment,proto3" json:"commitment,omitempty"` // DEPRECATED: unused; the claim signs (from, seq) only
-	Sig           []byte                 `protobuf:"bytes,4,opt,name=sig,proto3" json:"sig,omitempty"`
-	AuthPath      [][]byte               `protobuf:"bytes,5,rep,name=auth_path,json=authPath,proto3" json:"auth_path,omitempty"` // Merkle authentication path, bottom-up
+	Seq           uint64                 `protobuf:"varint,2,opt,name=seq,proto3" json:"seq,omitempty"` // the sequence being reserved (= the account's Seq)
+	Sig           []byte                 `protobuf:"bytes,3,opt,name=sig,proto3" json:"sig,omitempty"`
+	AuthPath      [][]byte               `protobuf:"bytes,4,rep,name=auth_path,json=authPath,proto3" json:"auth_path,omitempty"` // Merkle authentication path, bottom-up
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -213,13 +212,6 @@ func (x *ClaimSeq) GetSeq() uint64 {
 		return x.Seq
 	}
 	return 0
-}
-
-func (x *ClaimSeq) GetCommitment() []byte {
-	if x != nil {
-		return x.Commitment
-	}
-	return nil
 }
 
 func (x *ClaimSeq) GetSig() []byte {
@@ -450,8 +442,7 @@ func (x *RotateTreeTx) GetAuthPath() [][]byte {
 type Reservation struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Seq           uint64                 `protobuf:"varint,1,opt,name=seq,proto3" json:"seq,omitempty"`                                       // the reserved sequence
-	Commitment    []byte                 `protobuf:"bytes,2,opt,name=commitment,proto3" json:"commitment,omitempty"`                          // DEPRECATED: unused; reservations carry only seq
-	ExpiryHeight  uint64                 `protobuf:"varint,3,opt,name=expiry_height,json=expiryHeight,proto3" json:"expiry_height,omitempty"` // block height after which the claim lapses
+	ExpiryHeight  uint64                 `protobuf:"varint,2,opt,name=expiry_height,json=expiryHeight,proto3" json:"expiry_height,omitempty"` // block height after which the claim lapses
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -491,13 +482,6 @@ func (x *Reservation) GetSeq() uint64 {
 		return x.Seq
 	}
 	return 0
-}
-
-func (x *Reservation) GetCommitment() []byte {
-	if x != nil {
-		return x.Commitment
-	}
-	return nil
 }
 
 func (x *Reservation) GetExpiryHeight() uint64 {
@@ -689,15 +673,12 @@ const file_proto_sealstore_sealstore_proto_rawDesc = "" +
 	"\x04from\x18\x01 \x01(\fR\x04from\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x04R\x03seq\x121\n" +
 	"\ttransfers\x18\x03 \x03(\v2\x13.sealstore.TransferR\ttransfers\x12\x10\n" +
-	"\x03fee\x18\x04 \x01(\x04R\x03fee\"\x7f\n" +
+	"\x03fee\x18\x04 \x01(\x04R\x03fee\"_\n" +
 	"\bClaimSeq\x12\x12\n" +
 	"\x04from\x18\x01 \x01(\fR\x04from\x12\x10\n" +
-	"\x03seq\x18\x02 \x01(\x04R\x03seq\x12\x1e\n" +
-	"\n" +
-	"commitment\x18\x03 \x01(\fR\n" +
-	"commitment\x12\x10\n" +
-	"\x03sig\x18\x04 \x01(\fR\x03sig\x12\x1b\n" +
-	"\tauth_path\x18\x05 \x03(\fR\bauthPath\"\x8c\x01\n" +
+	"\x03seq\x18\x02 \x01(\x04R\x03seq\x12\x10\n" +
+	"\x03sig\x18\x03 \x01(\fR\x03sig\x12\x1b\n" +
+	"\tauth_path\x18\x04 \x03(\fR\bauthPath\"\x8c\x01\n" +
 	"\rSignPaymentTx\x12&\n" +
 	"\x04body\x18\x01 \x01(\v2\x12.sealstore.PaymentR\x04body\x12\x10\n" +
 	"\x03sig\x18\x02 \x01(\fR\x03sig\x12\x1b\n" +
@@ -710,13 +691,10 @@ const file_proto_sealstore_sealstore_proto_rawDesc = "" +
 	"\fRotateTreeTx\x12-\n" +
 	"\x04body\x18\x01 \x01(\v2\x19.sealstore.RotateTreeBodyR\x04body\x12\x10\n" +
 	"\x03sig\x18\x02 \x01(\fR\x03sig\x12\x1b\n" +
-	"\tauth_path\x18\x03 \x03(\fR\bauthPath\"d\n" +
+	"\tauth_path\x18\x03 \x03(\fR\bauthPath\"D\n" +
 	"\vReservation\x12\x10\n" +
-	"\x03seq\x18\x01 \x01(\x04R\x03seq\x12\x1e\n" +
-	"\n" +
-	"commitment\x18\x02 \x01(\fR\n" +
-	"commitment\x12#\n" +
-	"\rexpiry_height\x18\x03 \x01(\x04R\fexpiryHeight\"z\n" +
+	"\x03seq\x18\x01 \x01(\x04R\x03seq\x12#\n" +
+	"\rexpiry_height\x18\x02 \x01(\x04R\fexpiryHeight\"z\n" +
 	"\fAccountState\x12\x18\n" +
 	"\abalance\x18\x01 \x01(\x04R\abalance\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x04R\x03seq\x12\f\n" +

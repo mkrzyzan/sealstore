@@ -144,16 +144,14 @@ func TestRoundTripClaimSeq(t *testing.T) {
 	params := DefaultParams()
 	seed := []byte("some-seed")
 	from := []byte(hexAddr(0xaa))
-	commitment := [32]byte{0x0f, 0x1e}
 	seq := uint64(1)
 	digest := ClaimDigest(from, seq)
 	path := params.WOTSTreeAuthPath(seed, 0, params.ClaimLeaf(seq))
 	in := &ClaimSeq{
-		From:       from,
-		Seq:        seq,
-		Commitment: commitment[:],
-		Sig:        params.WOTSSign(seed, params.ClaimKeyIndex(seq), digest),
-		AuthPath:   authPathBytesForTest(path),
+		From:     from,
+		Seq:      seq,
+		Sig:      params.WOTSSign(seed, params.ClaimKeyIndex(seq), digest),
+		AuthPath: authPathBytesForTest(path),
 	}
 
 	raw, err := EncodeClaimSeq(in)
@@ -166,9 +164,6 @@ func TestRoundTripClaimSeq(t *testing.T) {
 	}
 	if !bytes.Equal(out.From, in.From) || out.Seq != in.Seq {
 		t.Errorf("Body = %+v, want %+v", out, in)
-	}
-	if !bytes.Equal(out.Commitment, in.Commitment) {
-		t.Errorf("Commitment = %x, want %x", out.Commitment, in.Commitment)
 	}
 	if !bytes.Equal(out.Sig, in.Sig) {
 		t.Errorf("Sig = %x, want %x", out.Sig, in.Sig)

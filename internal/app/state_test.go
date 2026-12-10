@@ -115,8 +115,14 @@ func nextRootFor(seed string, seq uint64) []byte {
 	return next[:]
 }
 
-// claimTx builds a ClaimSeq reserving seq with the given commitment. The claim
-// is signed by the claim-region key and proves it belongs to the stored tree.
+// claimTx builds a ClaimSeq reserving seq, signed by the claim-region key with
+// an auth path proving the leaf belongs to the stored tree.
+//
+// The commitment argument is accepted and deliberately NOT put in the message:
+// it names the settle body the caller intends to use, so a test can build two
+// claims for two different payments and assert they are byte-identical. Signing
+// it would make concurrent senders produce different signatures under one
+// one-time key and leak it.
 func claimTx(seed string, seq uint64, commitment [32]byte) []byte {
 	from := []byte(addrFor(seed))
 	params := tx.DefaultParams()

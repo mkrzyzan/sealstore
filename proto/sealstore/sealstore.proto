@@ -37,10 +37,9 @@ message Payment {
 // to by the stored tree root. The settle's own signature is the authorisation.
 message ClaimSeq {
   bytes from = 1;
-  uint64 seq = 2;        // the sequence being reserved (= the account's Seq)
-  bytes commitment = 3;  // DEPRECATED: unused; the claim signs (from, seq) only
-  bytes sig = 4;
-  repeated bytes auth_path = 5; // Merkle authentication path, bottom-up
+  uint64 seq = 2;               // the sequence being reserved (= the account's Seq)
+  bytes sig = 3;
+  repeated bytes auth_path = 4; // Merkle authentication path, bottom-up
 }
 
 // SignPaymentTx authorises a payment with a WOTS+ signature over the payment
@@ -87,8 +86,7 @@ message RotateTreeTx {
 // may use that sequence.
 message Reservation {
   uint64 seq = 1;           // the reserved sequence
-  bytes commitment = 2;     // DEPRECATED: unused; reservations carry only seq
-  uint64 expiry_height = 3; // block height after which the claim lapses
+  uint64 expiry_height = 2; // block height after which the claim lapses
 }
 
 // AccountState is the mutable on-chain state of one account, stored as the

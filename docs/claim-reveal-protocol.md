@@ -1,10 +1,10 @@
-> **Status (v0.1.1): the commitment is gone.** The claim now signs
-> `(from, seq)` only, so two concurrent claims are byte-identical and cannot leak
-> the claim key. Wherever this document says `commitment`, read *none*: the
-> settle's own WOTS+ signature is the authorisation, and the claim is a pure
-> reservation (`Pending{seq}`). Section numbers and the sequence diagram below
-> describe the superseded design; the reasoning about key regions, rotation and
-> replay still holds.
+> **Status: this document matches the current protocol.** The `commitment`
+> field has been removed from `ClaimSeq` and `Reservation` outright — the wire
+> format never carried it after v0.1.1, and nothing has been deployed that could
+> need it. The claim signs `(from, seq)` only, so two concurrent claims are
+> byte-identical and cannot leak the claim key. The settle's own WOTS+ signature
+> is the authorisation, and a claim is a pure reservation
+> (`Pending{seq, expiry_height}`).
 
 # Message Classes and the Claim-Reveal Protocol
 
@@ -69,10 +69,14 @@ message; it moves no funds. It carries:
 
 - `from` — the account,
 - `seq` — the sequence being reserved,
-- `commitment` — the digest of the settle message (payment body or rotation
-  body) that will use that sequence,
-- `sig` + `auth_path` — a WOTS+ signature over `sha256(from ‖ seq ‖ commitment)`
-  made by the **claim-region** key.
+- `sig` + `auth_path` — a WOTS+ signature over `sha256(from ‖ seq)` made by the
+  **claim-region** key.
+
+The claim deliberately binds **nothing else**: not the settle body, not the
+expiry. WOTS+ signing is deterministic in `(seed, key index, digest)`, so two
+clients sharing a seed who claim the same sequence emit byte-identical
+signatures. Anything client-chosen in this digest would make those signatures
+differ and leak the claim key to anyone reading the mempool.
 
 Because a forged claim can at worst reserve a sequence the rightful owner
 re-claims next, **claim-key reuse is harmless.** Yet claims are still
@@ -104,7 +108,7 @@ tree.
 Each send is **two on-chain steps**:
 
 ```
-step 1  CLAIM     ClaimSeq(from, s, commitment)          ─ signed with claim key (s % 128)
+step 1  CLAIM     ClaimSeq(from, s)                      ─ signed with claim key (s % 128)
 step 2  SETTLE    SignPaymentTx / RotateTreeTx(body)     ─ signed with tx key (128 + s % 128)
 ```
 
@@ -114,20 +118,20 @@ sequenceDiagram
     participant W as Wallet
     participant C as Chain
 
-    Note over W: read account seq = s<br/>build body, commitment = Hash(body ‖ next_tree_root)
+    Note over W: read account seq = s
 
-    W->>C: ClaimSeq(from, s, commitment)<br/>(signed with claim key s%128)
-    C->>C: outstanding Pending? s == seq?<br/>verify claim WOTS+ sig vs P
-    alt already reserved / wrong seq
+    W->>C: ClaimSeq(from, s)<br/>(signed with claim key s%128)
+    C->>C: outstanding Pending and unexpired? s == seq?<br/>verify claim WOTS+ sig vs P
+    alt live reservation / wrong seq
         C-->>W: "sequence already reserved" (retry next s)
     else accepted
-        C->>C: Pending := {seq: s, commitment}
+        C->>C: Pending := {seq: s, expiry: height + 100}
     end
 
     Note over W: only the claim winner continues<br/>sign with tx key 128 + (s%128)
 
     W->>C: SignPaymentTx / RotateTreeTx(body)<br/>(signed with tx key 128 + s%128)
-    C->>C: Pending exists? s == Pending.seq?<br/>digest == Pending.commitment?<br/>verify tx WOTS+ sig vs P
+    C->>C: Pending exists and unexpired? s == Pending.seq?<br/>verify tx WOTS+ sig vs P
     C->>C: apply, seq += 1, clear Pending<br/>(rotate P at s%128 == 127)
 ```
 
@@ -137,10 +141,16 @@ The client reads the account's current `seq`, and builds `s = seq`. It signs a
 `ClaimSeq` with the **claim-region** key `s % 128` and broadcasts it. The chain
 (`processClaimSeq`) atomically:
 
-1. rejects if the account already has an outstanding `Pending` reservation,
-2. rejects unless `s == state.Seq`,
+1. rejects unless `s == state.Seq`,
+2. rejects if a reservation is outstanding **and has not expired**,
 3. verifies the claim-region WOTS+ signature against `P`,
-4. records `Pending{seq: s, commitment}` and returns.
+4. records `Pending{seq: s, expiry_height: consensus height + DefaultClaimTTL}`
+   and returns.
+
+A reservation that is never settled lapses after `DefaultClaimTTL` (100) blocks
+— otherwise a wallet that died between claim and settle would brick the account
+permanently. Re-claiming after expiry is safe for the reason above: the owner
+re-issues a byte-identical signature, and only the settle key can move funds.
 
 Exactly **one** claim can win a given sequence — the single-slot `Pending`
 field is the serialization point that replaces the racy "read seq, sign" flow.
@@ -155,9 +165,13 @@ the **transaction-region** key `128 + (s % 128)` and broadcasts. The chain
 
 1. there is an outstanding `Pending` reservation,
 2. `Pending.seq == body.Seq`,
-3. the message digest **equals `Pending.commitment`** — so the claimed sequence
-   cannot be redirected to a different message,
+3. the reservation has not expired,
 4. the transaction-region WOTS+ signature verifies against `P`.
+
+The settle signature itself binds the body: the digest covers the payment body
+and the rotation target, and the WOTS+ signature reconstructs a leaf root that
+must lead to `P`. So a captured settle cannot be redirected to a different
+message — that property comes from the signature, not from the claim.
 
 On success it applies the effect, advances `seq`, and clears `Pending`.
 
@@ -169,15 +183,15 @@ On success it applies the effect, advances `seq`, and clears `Pending`.
   claim, and a settle is only accepted for a granted sequence. Therefore only
   one client ever signs with the transaction-region key for that sequence — no
   two distinct critical messages share a key.
-- **Commitment binding.** Even if an attacker captures a settle in transit, they
-  cannot swap in a different message: the digest must equal the commitment the
-  winning claim committed to.
+- **The settle signature binds the body.** Even if an attacker captures a settle
+  in transit, they cannot swap in a different message: the digest covers the
+  body and rotation target, and the signature must reconstruct a leaf root that
+  leads to `P`.
 - **Claims are relaxed yet authenticated.** A forged claim cannot move funds and
   cannot DoS the account (forging one requires the seed), but even a successful
   claim collision only forces the owner to re-claim the next sequence.
-- **Post-quantum throughout.** Claim signing, settle signing, commitment, and
-  the Merkle auth paths use only `sha256` — no new asymmetric primitive is
-  introduced.
+- **Post-quantum throughout.** Claim signing, settle signing and the Merkle auth
+  paths use only `sha256` — no new asymmetric primitive is introduced.
 
 ### Cost: two on-chain steps per send
 
