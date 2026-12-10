@@ -50,7 +50,7 @@ the secret. The checksum is included in `DefaultParams`.
 This chain uses **WOTS+** (the inner one-time signature of NIST FIPS 205 /
 SPHINCS+), not classic WOTS: each chain step is `F(K, r_i, x) =
 sha256(K || (x XOR r_i))[:n]` with a public constant key `K`, per-position public
-masks `r_i`, and an internal chain length `n = 16`. Randomising each step with a
+masks `r_i`, and an internal chain length `n = 24`. Randomising each step with a
 mask makes it harder to amortise one-way-function preimages across many chain
 positions and keys, closing the multi-target attacks that apply to a plain
 iterated hash.
@@ -65,28 +65,28 @@ construction, see:
   Schemes* (proof of strong unforgeability under chosen-message attacks in the
   standard model): https://eprint.iacr.org/2017/965
 
-The internal chain length is **half** the message digest length: the digest
-(`DigestLen = 32`) needs collision resistance (birthday bound `2^128`), while
-the chain only needs one-wayness. Because WOTS+ steps are keyed and masked, an
-`n = 16` chain does not weaken the scheme the way a 16-byte chain would in
-classic WOTS. Parameters: `w=8`, `n=16`, `DigestLen=32`.
+The internal chain length is smaller than the digest because the two need
+different properties: the digest (`DigestLen = 32`) needs collision resistance
+(birthday bound `2^128`), while the chain only needs one-wayness. Because WOTS+
+steps are keyed and masked, a shorter chain does not weaken the scheme the way
+an unkeyed iterated hash would. Parameters: `w=8`, `n=24`, `DigestLen=32`.
 
 ## Security level
 
-The parameter set in `DefaultParams` is `w = 8`, `n = 16` bytes, 34 chains
+The parameter set in `DefaultParams` is `w = 8`, `n = 24` bytes, 34 chains
 (32 message chunks + 2 checksum), 256 leaves per tree. Its security:
 
 | | Classical | Grover (quantum) |
 |---|---|---|
-| Hash-based one-time signature | 128-bit | 64-bit |
+| Hash-based one-time signature | 192-bit | 96-bit |
 | Merkle tree root (`sha256`) | 256-bit collision | 128-bit collision |
 
-So the current default is a **prototype** parameter set. The chain is genuinely
-hash-based — no curve math, nothing for Shor to attack — but 64-bit post-quantum
-security is not a production claim. `n = 24` gives 192/96-bit (1.5× signature
-size), `n = 32` gives 256/128-bit (2×). Changing `n` changes every WOTS+ root,
-so every address and every stored `P` — it is a hard fork, which is why it has
-not been done quietly.
+The chain is genuinely hash-based — no curve math, nothing for Shor to attack —
+and 96-bit post-quantum is a defensible prototyping level rather than a
+production one. `n = 32` gives 256/128-bit at 4/3× the signature size (1,088 B).
+Changing `n` changes every WOTS+ root, so every address and every stored `P`:
+it is a hard fork, and `n = 16 -> 24` was taken as one while the chain had no
+users.
 
 ## Open issue 1 — Root does not pin the account's current state
 
@@ -94,14 +94,24 @@ not been done quietly.
 itself encode `seq` or `balance`. Replay is prevented by the `seq` check and
 rotation; this is the same trust model as before and is considered acceptable.
 
-## Open issue 2 — a claim that is never settled bricks the account
+## Resolved — a claim that is never settled no longer bricks the account
 
-`processClaimSeq` refuses a new claim while `Pending` is set, and the only thing
-that clears `Pending` is a matching settle or rotation. A wallet that crashes
-between the two phases (or signs a settle the chain then rejects for an
-unrelated reason) leaves the account permanently unspendable: no expiry, no
-cancel, no override. This is the highest-impact correctness gap in the app, not
-a cryptographic one — see [CONTRIBUTING.md](CONTRIBUTING.md#known-gaps-ranked-by-usefulness).
+A wallet that crashed between claim and settle used to leave the account
+permanently unspendable: `processClaimSeq` refused a new claim while `Pending`
+was set, and only a matching settle or rotation cleared it — no expiry, no
+cancel, no override.
+
+Reservations now carry `expiry_height`, set to `height + DefaultClaimTTL` (100
+blocks) when the claim lands. After it passes, the sequence can be claimed
+again and the stale reservation is replaced. Re-claiming is safe because a
+claim signs only `(from, seq)`: the owner re-issues a byte-identical signature
+and reveals nothing new, while a squatter still cannot settle without the
+transaction-region key. The expiry is measured in consensus height, never in
+wall-clock time, so every node agrees.
+
+What remains open: there is no explicit `CancelClaim` transaction, so recovery
+costs one extra claim transaction rather than an immediate cancel. That is a
+usability gap, not a liveness one.
 
 ## Accepted limitations
 

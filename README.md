@@ -48,9 +48,9 @@ slots of a tree run low, the next payment rotates to a fresh tree; a dedicated
 `RotateTreeTx` rotates at any time as an emergency switch.
 
 - **WOTS+ parameters** are tunable (`DigestLen`, `HashLen`, `ChunkBits`,
-  `TreeSize`, `ClaimSize`); the defaults sign a 32-byte digest over 16-byte
+  `TreeSize`, `ClaimSize`); the defaults sign a 32-byte digest over 24-byte
   internal chains in 8-bit chunks: 32 message chunks + 2 checksum chunks = 34
-  chains, a ~544-byte signature, packed 256 per Merkle tree with a **128/128
+  chains, an 816-byte signature, packed 256 per Merkle tree with a **128/128
   claim/transaction split** (each tree holds 128 relaxed claim keys and 128
   critical transaction keys).
 - **Verification needs no public key.** The chain rebuilds each chain's public
@@ -59,13 +59,14 @@ slots of a tree run low, the next payment rotates to a fresh tree; a dedicated
   knowledge of the key and pins the exact payment body (a miner cannot swap in
   a different payment).
 
-**Security level, stated plainly.** With 16-byte chains the scheme is
-**128-bit classical and 64-bit under Grover's algorithm** — 34 chains of 16-byte
-values, 32 message chunks plus a 2-chunk checksum. That is a prototyping
-parameter, not a production one: 64-bit post-quantum is not something to
-advertise. `HashLen = 24` gives 192/96-bit at 1.5× the signature size,
-`HashLen = 32` gives 256/128-bit at 2×. Changing it changes every address and
-root, so it is a hard fork — see [SECURITY.md](SECURITY.md).
+**Security level, stated plainly.** With 24-byte chains the scheme is
+**192-bit classical and 96-bit under Grover's algorithm** — 34 chains of 24-byte
+values, 32 message chunks plus a 2-chunk checksum. The digest stays 32 bytes
+because it needs collision resistance; the chain needs only one-wayness.
+`HashLen = 32` gives 256/128-bit at 4/3× the signature size (1,088 B). This is
+still a prototyping parameter — 96-bit post-quantum is defensible rather than
+comfortable — and changing it changes every address and root, so it is a hard
+fork. See [SECURITY.md](SECURITY.md).
 
 Transactions are protobuf-encoded (`proto/sealstore/sealstore.proto`). Full
 spec: [`docs/wots-signed-payments.md`](docs/wots-signed-payments.md). The
@@ -77,10 +78,10 @@ one-time-key reuse are specified in
 
 | | WOTS+ (this chain) | ECDSA payment (typical) |
 |---|---|---|
-| **Byte footprint** | 544 B signature + 256 B auth path = 800 B; ~963 B protobuf per settle, plus a ~922 B claim | ~110 B in 1 tx — Bitcoin P2WPKH or Ethereum (65 B r‖s‖v) |
+| **Byte footprint** | 816 B signature + 256 B auth path = 1,072 B; ~1,235 B protobuf per settle, plus a ~1,160 B claim | ~110 B in 1 tx — Bitcoin P2WPKH or Ethereum (65 B r‖s‖v) |
 | **Computation** | ~34 chains × ~4k sha256 to verify — measured **1.0 ms** per verify, no curve math | 1 ECDSA verify (double scalar multiplication, ~50–100 µs) |
 | **Post-quantum** | Resistant (hash-based); Grover halves strength only | Broken by Shor's algorithm |
-| **Blockchain ops** | 2 txs *and 2 WOTS+ signatures* per send: a signed claim (922 B) then the signed settle (963 B), in two blocks | 1 tx, 1 signature; two balance writes |
+| **Blockchain ops** | 2 txs *and 2 WOTS+ signatures* per send: a signed claim (1,160 B) then the signed settle (1,235 B), in two blocks | 1 tx, 1 signature; two balance writes |
 
 - **You pay:** a much larger signature and one-time keys (each send burns one
   key; the account rotates to a fresh tree root every 128 sends), plus **two
