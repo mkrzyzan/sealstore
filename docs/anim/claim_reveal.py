@@ -11,6 +11,7 @@ be authorised by a one-time key without two clients ever reusing that key?
 import glob
 import math
 import os
+import sys
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -252,12 +253,23 @@ def draw_frame(i):
 
 
 def main():
-    n = int(TOTAL * FPS)
-    frames = [draw_frame(i) for i in range(n)]
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "claim-reveal.gif")
+    """Write the full loop, or a feed-length cut with --short.
+
+    The full loop is for the README. The short cut drops the title and summary
+    scenes because a 12 s loop autoplays badly in a LinkedIn or X feed.
+    """
+    short = "--short" in sys.argv
+    if short:
+        first, last = int(PH[1][0] * FPS), int(PH[3][1] * FPS)
+    else:
+        first, last = 0, int(TOTAL * FPS)
+
+    frames = [draw_frame(i) for i in range(first, last)]
+    name = "claim-reveal-short.gif" if short else "claim-reveal.gif"
+    out = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
     frames[0].save(out, save_all=True, append_images=frames[1:],
                    duration=int(1000 / FPS), loop=0, optimize=True)
-    print(f"wrote {out}  {n} source frames  {os.path.getsize(out)/1024:.0f} KiB")
+    print(f"wrote {out}  {last - first} source frames  {os.path.getsize(out)/1024:.0f} KiB")
 
 
 if __name__ == "__main__":
