@@ -33,6 +33,11 @@ when the payment slots run low), so nothing reusable is ever exposed.
 
 ## ⚙️ How it works
 
+![How a SealStore payment works](docs/anim/claim-reveal.gif)
+
+*12-second loop: the account, two wallets racing for one sequence, the settle,
+and why neither claim leaks a key. Regenerate with `python3 docs/anim/claim_reveal.py`.*
+
 A **WOTS+ key** is a set of **keyed, masked** hash chains. Each chain step is
 `F(K, r_i, x) = sha256(K || (x XOR r_i))` — a per-position random mask `r_i` and
 a public key `K` — matching the inner one-time signature of NIST FIPS 205
